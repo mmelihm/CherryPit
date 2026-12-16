@@ -2197,15 +2197,35 @@ impl UpdateProvider for SnapProvider {
     }
     async fn apply_updates(&self, items: &[UpdateItem], progress_tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
         for item in items {
-            let mut child = Command::new("snap").args(["refresh", &item.name]).stdout(Stdio::piped()).spawn()
+            let _ = progress_tx.send(UpdateProgress::Log(format!("[Snap] {} indiriliyor ve kuruluyor (bu islem paket boyutuna gore biraz surebilir)...", item.name))).await;
+            let mut child = Command::new("snap")
+                .args(["refresh", &item.name])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
                 .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
             if let Some(stdout) = child.stdout.take() {
                 let mut reader = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
-                    let _ = progress_tx.send(UpdateProgress::Log(line)).await;
+                    if !line.trim().is_empty() {
+                        let _ = progress_tx.send(UpdateProgress::Log(line)).await;
+                    }
                 }
             }
-            let _ = child.wait().await;
+            if let Some(stderr) = child.stderr.take() {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if !line.trim().is_empty() {
+                        let _ = progress_tx.send(UpdateProgress::Log(format!("[Snap] {}", line))).await;
+                    }
+                }
+            }
+            let status = child.wait().await.map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
+            if status.success() {
+                let _ = progress_tx.send(UpdateProgress::Log(format!("[Snap] {} tamamlandi.", item.name))).await;
+            } else {
+                let _ = progress_tx.send(UpdateProgress::Log(format!("[Snap] {} guncellenemedi (uygulama acik olabilir).", item.name))).await;
+            }
         }
         Ok(())
     }

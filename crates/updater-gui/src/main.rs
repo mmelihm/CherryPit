@@ -2613,6 +2613,16 @@ async fn scan_all_sources() -> (
 }
 
 async fn set_systemd_timer(enable: bool) -> bool {
+    if let Ok(home) = std::env::var("HOME") {
+        let user_dir = std::path::PathBuf::from(&home).join(".config/systemd/user");
+        let _ = tokio::fs::create_dir_all(&user_dir).await;
+        let service = "[Unit]\nDescription=CherryPit Daily Update Check\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/env bash -lc 'if command -v notify-send >/dev/null 2>&1; then UPDATES=$(apt list --upgradable 2>/dev/null | grep -c upgradable || true); if [ \"$UPDATES\" -gt 0 ]; then notify-send \"CherryPit\" \"$UPDATES system updates available\"; fi; fi'\n";
+        let timer = "[Unit]\nDescription=Daily CherryPit Update Check\n\n[Timer]\nOnBootSec=10min\nOnUnitActiveSec=24h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n";
+        let _ = tokio::fs::write(user_dir.join("cherrypit-check.service"), service).await;
+        let _ = tokio::fs::write(user_dir.join("cherrypit-check.timer"), timer).await;
+        let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status().await;
+    }
+
     let action = if enable { "enable" } else { "disable" };
     let _ = Command::new("systemctl")
         .args(["--user", action, "--now", "cherrypit-check.timer"])
