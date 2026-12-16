@@ -1021,7 +1021,9 @@ impl App {
                             get_installed_applications(),
                             Message::InstalledLoaded,
                         )];
-                        if matches!(job_kind, Some(JobKind::Updates { .. })) {
+                        if let Some(JobKind::Updates { items: updated, .. }) = &job_kind {
+                            self.items.retain(|it| !updated.iter().any(|u| u.id == it.id));
+                            self.is_scanning = true;
                             tasks.push(Task::perform(
                                 scan_all_sources(),
                                 |(items, held, provs, errs, ts, tmr)| {
@@ -2478,17 +2480,17 @@ async fn execute_live_job(
 
     let res = match job.kind {
         JobKind::InstallApp { provider, name } => {
-            install_application(&job.root, &provider, &name, log_tx)
+            install_application(&job.root, &provider, &name, log_tx.clone())
                 .await
                 .map(|_| ())
         }
         JobKind::RemoveApp { provider, name } => {
-            remove_application(&job.root, &provider, &name, log_tx)
+            remove_application(&job.root, &provider, &name, log_tx.clone())
                 .await
                 .map(|_| ())
         }
         JobKind::InstallLocalFile { file_path } => {
-            install_local_package_file(&job.root, &file_path, log_tx)
+            install_local_package_file(&job.root, &file_path, log_tx.clone())
                 .await
                 .map(|_| ())
         }
@@ -2513,7 +2515,8 @@ async fn execute_live_job(
                     .collect();
                 if !matching.is_empty() {
                     if let Some(cmd) = prov.privileged_update_cmd(&matching) {
-                        root_cmds.push(i18n::tr_fmt(i18n::Lang::load_saved_or_system(), i18n::MsgKey::AutoMsg71, &[&(prov.name()).to_string(), &(cmd).to_string()]));
+                        let _ = log_tx.send(i18n::tr_fmt(i18n::Lang::load_saved_or_system(), i18n::MsgKey::AutoMsg71, &[&(prov.name()).to_string(), &(cmd).to_string()])).await;
+                        root_cmds.push(cmd);
                     }
                 }
             }
@@ -2558,6 +2561,7 @@ async fn execute_live_job(
         }
     };
 
+    drop(log_tx);
     let _ = forwarder.await;
     res
 }
