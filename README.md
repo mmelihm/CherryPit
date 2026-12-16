@@ -31,7 +31,7 @@ Download `CherryPit-x86_64.AppImage` from the Releases page and run it with zero
 
 ## Building from Source
 
-    git clone https://github.com/YOUR_USERNAME/CherryPit.git
+    git clone https://github.com/mmelihm/CherryPit.git
     cd CherryPit
     cargo run --release -p updater-gui
 
