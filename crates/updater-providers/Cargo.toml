@@ -1,0 +1,13 @@
+[package]
+name = "updater-providers"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+updater-core = { path = "../updater-core" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }

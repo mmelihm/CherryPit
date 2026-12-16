@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2a121b"/>
+      <stop offset="100%" stop-color="#14090e"/>
+    </linearGradient>
+    <radialGradient id="cherry1" cx="35%" cy="30%" r="65%">
+      <stop offset="0%" stop-color="#ff5c8a"/>
+      <stop offset="55%" stop-color="#d81b5b"/>
+      <stop offset="100%" stop-color="#7a0930"/>
+    </radialGradient>
+    <radialGradient id="cherry2" cx="35%" cy="30%" r="65%">
+      <stop offset="0%" stop-color="#ff759c"/>
+      <stop offset="55%" stop-color="#e32465"/>
+      <stop offset="100%" stop-color="#850b35"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)" stroke="#b81d4e" stroke-width="4"/>
+  <!-- Saplar -->
+  <path d="M50 74 C52 46, 68 32, 84 24" fill="none" stroke="#4ade80" stroke-width="5" stroke-linecap="round"/>
+  <path d="M82 78 C78 52, 78 36, 84 24" fill="none" stroke="#22c55e" stroke-width="5" stroke-linecap="round"/>
+  <!-- Yaprak -->
+  <path d="M84 24 C96 18, 108 24, 106 34 C96 38, 86 32, 84 24 Z" fill="#4ade80"/>
+  <!-- Kirazlar -->
+  <circle cx="48" cy="82" r="21" fill="url(#cherry1)"/>
+  <ellipse cx="41" cy="74" rx="5" ry="3" transform="rotate(-25 41 74)" fill="#ffd6e3" opacity="0.75"/>
+  <circle cx="82" cy="86" r="19" fill="url(#cherry2)"/>
+  <ellipse cx="76" cy="78" rx="4.5" ry="2.8" transform="rotate(-25 76 78)" fill="#ffd6e3" opacity="0.75"/>
+</svg>
