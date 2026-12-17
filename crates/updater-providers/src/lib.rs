@@ -2198,8 +2198,13 @@ impl UpdateProvider for SnapProvider {
     async fn apply_updates(&self, items: &[UpdateItem], progress_tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
         for item in items {
             let _ = progress_tx.send(UpdateProgress::Log(format!("[Snap] {} indiriliyor ve kuruluyor (bu islem paket boyutuna gore biraz surebilir)...", item.name))).await;
-            let mut child = Command::new("snap")
-                .args(["refresh", &item.name])
+            let mut child = Command::new("sh")
+                .args([
+                    "-c",
+                    "sudo -n snap refresh \"$1\" 2>&1 || pkexec snap refresh \"$1\" 2>&1",
+                    "sh",
+                    &item.name,
+                ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()

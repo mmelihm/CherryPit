@@ -168,7 +168,7 @@ fn update_download_progress_from_line(line: &str, state: &mut DownloadProgressSt
     }
     let lower = line.to_lowercase();
     if lower.contains("unpacking") || lower.contains("setting up") || lower.contains(i18n::tr(i18n::Lang::load_saved_or_system(), i18n::MsgKey::AutoMsg1)) || lower.contains("kuruluyor") {
-        state.phase = "Kuruluyor".into();
+        state.phase = i18n::tr(i18n::Lang::load_saved_or_system(), i18n::MsgKey::InstallingPhase).into();
         if state.percent.unwrap_or(0.0) < 75.0 {
             state.percent = Some(75.0);
             if let Some(t) = state.total_bytes {
@@ -451,6 +451,7 @@ enum Page {
     Updates,
     HeldPackages,
     Maintenance,
+    Managers,
 }
 
 #[derive(Debug, Clone)]
@@ -483,6 +484,8 @@ struct ActiveJob {
 #[derive(Debug, Clone)]
 enum Message {
     LanguageChanged(i18n::Lang),
+    ToggleLangPicker,
+    LangSearchChanged(String),
     SelectPage(Page),
     OpenAppDetail(AppSearchResult),
     DetailMetadataLoaded(AppDetailMetadata),
@@ -506,6 +509,7 @@ enum Message {
     TimerToggled(bool),
     ToggleConsole,
     StartUpdates,
+    ManagersLoaded((Vec<ManagerInfo>, usize, usize)),
     RequestCancel,
     StreamLog(String),
     TickSpinner,
@@ -531,6 +535,8 @@ enum Message {
 
 struct App {
     lang: i18n::Lang,
+    lang_search_query: String,
+    lang_picker_open: bool,
     current_page: Page,
     previous_page: Page,
     selected_app: Option<AppSearchResult>,
@@ -560,6 +566,9 @@ struct App {
     has_timeshift: bool,
     take_snapshot: bool,
     timer_enabled: bool,
+    managers_cache: Vec<ManagerInfo>,
+    appimage_store_count: usize,
+    tarball_store_count: usize,
     search_query: String,
     search_results: Vec<AppSearchResult>,
     is_searching_apps: bool,
@@ -604,6 +613,8 @@ impl App {
 
         let app = Self {
             lang: i18n::Lang::load_saved_or_system(),
+            lang_search_query: String::new(),
+            lang_picker_open: false,
             current_page: Page::Discover(i18n::tr(lang, i18n::MsgKey::CatDiscover).into()),
             previous_page: Page::Discover(i18n::tr(lang, i18n::MsgKey::CatDiscover).into()),
             selected_app: None,
@@ -633,6 +644,9 @@ impl App {
             has_timeshift: false,
             take_snapshot: false,
             timer_enabled: false,
+            managers_cache: Vec::new(),
+            appimage_store_count: 0,
+            tarball_store_count: 0,
             search_query: String::new(),
             search_results: Vec::new(),
             is_searching_apps: false,
@@ -709,6 +723,19 @@ impl App {
                 }
                 self.lang = lang;
                 self.lang.save_preference();
+                self.lang_picker_open = false;
+                self.lang_search_query.clear();
+                Task::none()
+            }
+            Message::ToggleLangPicker => {
+                self.lang_picker_open = !self.lang_picker_open;
+                if !self.lang_picker_open {
+                    self.lang_search_query.clear();
+                }
+                Task::none()
+            }
+            Message::LangSearchChanged(q) => {
+                self.lang_search_query = q;
                 Task::none()
             }
             Message::SelectPage(page) => {
@@ -727,6 +754,12 @@ impl App {
                         return Task::perform(
                             get_installed_applications(),
                             Message::InstalledLoaded,
+                        );
+                    }
+                    Page::Managers => {
+                        return Task::perform(
+                            collect_managers_overview(),
+                            Message::ManagersLoaded,
                         );
                     }
                     _ => {}
@@ -902,6 +935,12 @@ impl App {
                 } else {
                     i18n::tr(self.lang, i18n::MsgKey::AutoMsg5).into()
                 });
+                Task::none()
+            }
+            Message::ManagersLoaded((mgrs, appimg_cnt, tar_cnt)) => {
+                self.managers_cache = mgrs;
+                self.appimage_store_count = appimg_cnt;
+                self.tarball_store_count = tar_cnt;
                 Task::none()
             }
             Message::StartUpdates => {
@@ -1602,13 +1641,79 @@ impl App {
         );
 
         sidebar_items = sidebar_items.push(
-            iced::widget::pick_list(
-                &i18n::Lang::ALL[..],
-                Some(self.lang),
-                Message::LanguageChanged,
-            )
-            .width(Length::Fill)
+            button(self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersTitle)).size(14))
+                .width(Length::Fill)
+                .padding([9, 14])
+                .style(sidebar_nav_style(self.current_page == Page::Managers))
+                .on_press(Message::SelectPage(Page::Managers)),
         );
+
+        let lang_arrow = if self.lang_picker_open { "▲" } else { "▼" };
+        let lang_toggle_btn = button(
+            row![
+                iced::widget::text(self.lang.safe_label())
+                    .font(self.lang.font())
+                    .size(13)
+                    .width(Length::Fill),
+                iced::widget::text(lang_arrow).font(self.lang.latin_font()).size(11),
+            ]
+            .align_y(iced::Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([7, 10])
+        .on_press(Message::ToggleLangPicker);
+
+        sidebar_items = sidebar_items.push(lang_toggle_btn);
+
+        if self.lang_picker_open {
+            let q_lower = self.lang_search_query.trim().to_lowercase();
+            let search_box = text_input("Dil ara / Search lang...", &self.lang_search_query)
+                .on_input(Message::LangSearchChanged)
+                .padding([5, 8])
+                .size(12)
+                .width(Length::Fill);
+
+            let mut lang_list_col = column![].spacing(2);
+            let mut match_count = 0usize;
+            for &candidate in &i18n::Lang::ALL {
+                if candidate.matches_query(&q_lower) {
+                    match_count += 1;
+                    let is_active = candidate == self.lang;
+                    let item_btn = button(
+                        iced::widget::text(candidate.safe_label())
+                            .font(candidate.font())
+                            .size(12),
+                    )
+                    .width(Length::Fill)
+                    .padding([4, 8])
+                    .style(if is_active {
+                        cherry_button_style
+                    } else {
+                        subtle_button_style
+                    })
+                    .on_press(Message::LanguageChanged(candidate));
+                    lang_list_col = lang_list_col.push(item_btn);
+                }
+            }
+
+            if match_count == 0 {
+                lang_list_col = lang_list_col.push(
+                    container(self.txt("—").size(12)).padding([4, 8]),
+                );
+            }
+
+            let picker_panel = container(
+                column![
+                    search_box,
+                    scrollable(lang_list_col).height(Length::Fixed(185.0)),
+                ]
+                .spacing(6),
+            )
+            .padding(6)
+            .width(Length::Fill);
+
+            sidebar_items = sidebar_items.push(picker_panel);
+        }
         sidebar_items = sidebar_items.push(Space::with_height(Length::Fill));
 
         sidebar_items = sidebar_items.push(
@@ -1878,7 +1983,7 @@ impl App {
                     for alt in &app.alternatives {
                         let is_selected = alt.provider_name == app.provider_name;
                         let label = if alt.installed {
-                            format!("{} (Kurulu)", alt.provider_name)
+                            i18n::tr_fmt(self.lang, i18n::MsgKey::ProviderInstalledFmt, &[&alt.provider_name])
                         } else {
                             alt.provider_name.clone()
                         };
@@ -2183,14 +2288,28 @@ impl App {
                                 .on_toggle(move |c| Message::ToggleItem(idx, c)),
                             column![
                                 row![
-                                    self.ltxt(&item.name).size(15),
+                                    self.txt(if item.name == "Donanım / BIOS Firmware Güncellemesi" {
+                                        i18n::tr(self.lang, i18n::MsgKey::FirmwareUpdateDesc)
+                                    } else {
+                                        item.name.as_str()
+                                    }).size(15),
                                     risk_badge,
                                     running_badge,
                                 ]
                                 .align_y(Alignment::Center),
                                 self.txt(format!(
                                     "{}  |  {}  →  {}",
-                                    item.provider_name, item.current_version, item.new_version
+                                    item.provider_name,
+                                    if item.current_version == "Kurulu" || item.current_version == "Installed" {
+                                        i18n::tr(self.lang, i18n::MsgKey::InstalledWord)
+                                    } else {
+                                        item.current_version.as_str()
+                                    },
+                                    if item.new_version == "Yeni Sürüm" || item.new_version == "New Version" {
+                                        i18n::tr(self.lang, i18n::MsgKey::NewVersionWord)
+                                    } else {
+                                        item.new_version.as_str()
+                                    }
                                 ))
                                 .size(12)
                                 .color(Color::from_rgb(0.70, 0.65, 0.68))
@@ -2379,6 +2498,96 @@ impl App {
                 .spacing(14);
 
                 body_col = body_col.push(maint_cards);
+            }
+            &Page::Managers => {
+                body_col = body_col.push(self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersTitle)).size(24));
+                body_col = body_col.push(
+                    self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersSubtitle))
+                        .size(14),
+                );
+
+                let mut mgr_list = column![].spacing(8);
+                for m in &self.managers_cache {
+                    let status_txt = if m.available {
+                        i18n::tr(self.lang, i18n::MsgKey::ManagersInstalledFmt).replacen("{}", &m.installed_count.to_string(), 1).replacen("{}", &m.path, 1)
+                    } else {
+                        i18n::tr(self.lang, i18n::MsgKey::ManagersNotInstalled).to_string()
+                    };
+                    let row_content = row![
+                        column![
+                            self.txt(&m.name).size(15),
+                            self.txt(i18n::tr(self.lang, m.subtitle)).size(12),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        self.txt(status_txt).size(12),
+                    ]
+                    .align_y(iced::Alignment::Center);
+
+                    let card = container(row_content)
+                        .padding([12, 16])
+                        .width(Length::Fill)
+                        .style(|_theme| container::Style {
+                            background: Some(CARD_BG.into()),
+                            border: iced::Border {
+                                radius: 10.0.into(),
+                                width: 1.0,
+                                color: CARD_BORDER,
+                            },
+                            ..Default::default()
+                        });
+                    mgr_list = mgr_list.push(card);
+                }
+
+                body_col = body_col.push(self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersSectionPkgs)).size(16));
+                body_col = body_col.push(mgr_list);
+
+                body_col = body_col.push(self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersSectionStores)).size(16));
+                body_col = body_col.push(
+                    container(
+                        column![
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersAppImageStoreFmt).replacen("{}", &self.appimage_store_count.to_string(), 1)).size(13),
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersTarballStoreFmt).replacen("{}", &self.tarball_store_count.to_string(), 1)).size(13),
+                        ]
+                        .spacing(6),
+                    )
+                    .padding([12, 16])
+                    .width(Length::Fill)
+                    .style(|_theme| container::Style {
+                        background: Some(CARD_BG.into()),
+                        border: iced::Border {
+                            radius: 10.0.into(),
+                            width: 1.0,
+                            color: CARD_BORDER,
+                        },
+                        ..Default::default()
+                    }),
+                );
+
+                let mut counts_col = column![].spacing(6);
+                for m in &self.managers_cache {
+                    counts_col = counts_col.push(
+                        row![
+                            self.txt(&m.name).size(13).width(Length::Fill),
+                            self.txt(format!("{}", m.installed_count)).size(13),
+                        ],
+                    );
+                }
+                body_col = body_col.push(self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersSectionInstalled)).size(16));
+                body_col = body_col.push(
+                    container(counts_col)
+                        .padding([12, 16])
+                        .width(Length::Fill)
+                        .style(|_theme| container::Style {
+                            background: Some(CARD_BG.into()),
+                            border: iced::Border {
+                                radius: 10.0.into(),
+                                width: 1.0,
+                                color: CARD_BORDER,
+                            },
+                            ..Default::default()
+                        }),
+                );
             }
         }
 
@@ -2614,6 +2823,83 @@ async fn scan_all_sources() -> (
     });
 
     (all_items, held, provider_names, errors, has_ts, timer_active)
+}
+
+#[derive(Clone, Debug)]
+struct ManagerInfo {
+    name: String,
+    subtitle: i18n::MsgKey,
+    path: String,
+    installed_count: usize,
+    available: bool,
+}
+
+async fn collect_managers_overview() -> (Vec<ManagerInfo>, usize, usize) {
+    let specs: &[(&str, i18n::MsgKey, &[&str], &[&str])] = &[
+        ("APT / dpkg", i18n::MsgKey::MgrDescApt, &["dpkg-query", "apt"], &["-W", "-f=x\n"]),
+        ("Pacman", i18n::MsgKey::MgrDescPacman, &["pacman"], &["-Qq"]),
+        ("DNF / RPM", i18n::MsgKey::MgrDescDnf, &["rpm", "dnf"], &["-qa"]),
+        ("Zypper", i18n::MsgKey::MgrDescZypper, &["zypper"], &["se", "--installed-only", "-t", "package"]),
+        ("Flatpak", i18n::MsgKey::MgrDescFlatpak, &["flatpak"], &["list", "--app", "--columns=application"]),
+        ("Snap", i18n::MsgKey::MgrDescSnap, &["snap"], &["list"]),
+        ("Homebrew", i18n::MsgKey::MgrDescHomebrew, &["brew"], &["list", "--formula"]),
+        ("fwupd", i18n::MsgKey::MgrDescFwupd, &["fwupdmgr"], &["get-devices"]),
+    ];
+
+    let mut managers = Vec::new();
+    for (name, subtitle, bins, count_args) in specs {
+        let mut found_bin: Option<String> = None;
+        for b in *bins {
+            if let Ok(out) = Command::new("which").arg(b).output().await {
+                if out.status.success() {
+                    let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !path_str.is_empty() {
+                        found_bin = Some(path_str);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(bin_path) = found_bin {
+            let count = Command::new(&bin_path)
+                .args(*count_args)
+                .output()
+                .await
+                .map(|o| {
+                    let txt = String::from_utf8_lossy(&o.stdout);
+                    let lines = txt.lines().filter(|l| !l.trim().is_empty()).count();
+                    if *name == "Snap" && lines > 0 { lines - 1 } else { lines }
+                })
+                .unwrap_or(0);
+            managers.push(ManagerInfo {
+                name: (*name).to_string(),
+                subtitle: *subtitle,
+                path: bin_path,
+                installed_count: count,
+                available: true,
+            });
+        } else {
+            managers.push(ManagerInfo {
+                name: (*name).to_string(),
+                subtitle: *subtitle,
+                path: "Kurulu degil".to_string(),
+                installed_count: 0,
+                available: false,
+            });
+        }
+    }
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let appimage_dir = std::path::PathBuf::from(&home).join(".local/share/cherrypit/appimages");
+    let tarball_dir = std::path::PathBuf::from(&home).join(".local/share/cherrypit/tarballs");
+    let count_files = |d: &std::path::PathBuf| -> usize {
+        std::fs::read_dir(d)
+            .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+            .unwrap_or(0)
+    };
+
+    (managers, count_files(&appimage_dir), count_files(&tarball_dir))
 }
 
 async fn set_systemd_timer(enable: bool) -> bool {
