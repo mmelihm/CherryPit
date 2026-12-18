@@ -18,7 +18,7 @@ use updater_core::{AppDetailMetadata, AppSearchResult, RiskLevel, UpdateItem, Up
 use updater_providers::{
     cherrypit_icon_path, clean_system_caches, detect_providers, fetch_app_detail_metadata,
     get_featured_apps, get_installed_applications, hold_package, install_application,
-    install_local_package_file, launch_application, list_held_packages, repair_package_locks_and_state, pick_local_package_file, remove_application,
+    install_local_package_file, launch_application, list_held_packages, manage_package_manager, repair_package_locks_and_state, pick_local_package_file, remove_application,
     search_applications, sync_all_repositories, unhold_package, RootSession,
 };
 
@@ -471,6 +471,10 @@ enum JobKind {
     InstallLocalFile {
         file_path: String,
     },
+    ManageManager {
+        name: String,
+        install: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -510,6 +514,8 @@ enum Message {
     ToggleConsole,
     StartUpdates,
     ManagersLoaded((Vec<ManagerInfo>, usize, usize)),
+    InstallManager(String),
+    RemoveManager(String),
     RequestCancel,
     StreamLog(String),
     TickSpinner,
@@ -943,6 +949,44 @@ impl App {
                 self.tarball_store_count = tar_cnt;
                 Task::none()
             }
+            Message::InstallManager(name) => {
+                if self.active_job.is_some() {
+                    return Task::none();
+                }
+                self.job_counter += 1;
+                self.is_unpacking = false;
+                self.show_console = true;
+                self.logs.clear();
+                self.logs.push(format!("{} paket yöneticisi kuruluyor...", name));
+                self.download_progress = DownloadProgressState::default();
+                self.spinner_angle = 0.0;
+                self.active_job = Some(ActiveJob {
+                    id: self.job_counter,
+                    kind: JobKind::ManageManager { name, install: true },
+                    root: self.root_session.clone(),
+                    cancel_flag: Arc::new(AtomicBool::new(false)),
+                });
+                Task::none()
+            }
+            Message::RemoveManager(name) => {
+                if self.active_job.is_some() {
+                    return Task::none();
+                }
+                self.job_counter += 1;
+                self.is_unpacking = false;
+                self.show_console = true;
+                self.logs.clear();
+                self.logs.push(format!("{} paket yöneticisi kaldırılıyor...", name));
+                self.download_progress = DownloadProgressState::default();
+                self.spinner_angle = 0.0;
+                self.active_job = Some(ActiveJob {
+                    id: self.job_counter,
+                    kind: JobKind::ManageManager { name, install: false },
+                    root: self.root_session.clone(),
+                    cancel_flag: Arc::new(AtomicBool::new(false)),
+                });
+                Task::none()
+            }
             Message::StartUpdates => {
                 let selected: Vec<UpdateItem> =
                     self.items.iter().filter(|i| i.selected).cloned().collect();
@@ -1060,6 +1104,19 @@ impl App {
                             get_installed_applications(),
                             Message::InstalledLoaded,
                         )];
+                        if matches!(&job_kind, Some(JobKind::ManageManager { .. })) {
+                            tasks.push(Task::perform(
+                                collect_managers_overview(),
+                                Message::ManagersLoaded,
+                            ));
+                            self.is_scanning = true;
+                            tasks.push(Task::perform(
+                                scan_all_sources(),
+                                |(items, held, provs, errs, ts, tmr)| {
+                                    Message::ScanCompleted(items, held, provs, errs, ts, tmr)
+                                },
+                            ));
+                        }
                         if let Some(JobKind::Updates { items: updated, .. }) = &job_kind {
                             self.items.retain(|it| !updated.iter().any(|u| u.id == it.id));
                             self.is_scanning = true;
@@ -2506,12 +2563,54 @@ impl App {
                         .size(14),
                 );
 
+                let is_busy = self.active_job.is_some();
                 let mut mgr_list = column![].spacing(8);
                 for m in &self.managers_cache {
                     let status_txt = if m.available {
                         i18n::tr(self.lang, i18n::MsgKey::ManagersInstalledFmt).replacen("{}", &m.installed_count.to_string(), 1).replacen("{}", &m.path, 1)
                     } else {
                         i18n::tr(self.lang, i18n::MsgKey::ManagersNotInstalled).to_string()
+                    };
+                    let is_core_pm = matches!(
+                        m.name.as_str(),
+                        "APT / dpkg" | "Pacman" | "DNF / RPM" | "Zypper"
+                    );
+                    let action_el: Element<'_, Message> = if is_core_pm {
+                        self.txt("🔒 Sistem").size(11).into()
+                    } else if m.available {
+                        button(
+                            container(
+                                self.txt(i18n::tr(self.lang, i18n::MsgKey::RemovePackage))
+                                    .size(12),
+                            )
+                            .center_x(Length::Fill),
+                        )
+                        .style(subtle_button_style)
+                        .on_press_maybe(if is_busy {
+                            None
+                        } else {
+                            Some(Message::RemoveManager(m.name.clone()))
+                        })
+                        .width(84)
+                        .padding([6, 10])
+                        .into()
+                    } else {
+                        button(
+                            container(
+                                self.txt(i18n::tr(self.lang, i18n::MsgKey::InstallPackage))
+                                    .size(12),
+                            )
+                            .center_x(Length::Fill),
+                        )
+                        .style(cherry_button_style)
+                        .on_press_maybe(if is_busy {
+                            None
+                        } else {
+                            Some(Message::InstallManager(m.name.clone()))
+                        })
+                        .width(84)
+                        .padding([6, 10])
+                        .into()
                     };
                     let row_content = row![
                         column![
@@ -2521,6 +2620,8 @@ impl App {
                         .spacing(2)
                         .width(Length::Fill),
                         self.txt(status_txt).size(12),
+                        Space::with_width(12),
+                        action_el,
                     ]
                     .align_y(iced::Alignment::Center);
 
@@ -2700,6 +2801,11 @@ async fn execute_live_job(
         }
         JobKind::InstallLocalFile { file_path } => {
             install_local_package_file(&job.root, &file_path, log_tx.clone())
+                .await
+                .map(|_| ())
+        }
+        JobKind::ManageManager { name, install } => {
+            manage_package_manager(&job.root, &name, install, log_tx.clone())
                 .await
                 .map(|_| ())
         }

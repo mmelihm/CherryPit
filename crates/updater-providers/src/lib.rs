@@ -2276,3 +2276,139 @@ impl UpdateProvider for FwupdProvider {
         Ok(())
     }
 }
+
+pub async fn manage_package_manager(
+    root: &RootSession,
+    manager_name: &str,
+    install: bool,
+    log_tx: mpsc::Sender<String>,
+) -> Result<String, String> {
+    let protected = ["APT / dpkg", "Pacman", "DNF / RPM", "Zypper"];
+    if protected.contains(&manager_name) {
+        return Err(format!(
+            "{} sistemin çekirdek paket yöneticisidir; güvenlik nedeniyle kaldırılamaz veya değiştirilemez.",
+            manager_name
+        ));
+    }
+
+    let native = if cmd_exists("apt-get").await {
+        "apt"
+    } else if cmd_exists("dnf").await {
+        "dnf"
+    } else if cmd_exists("pacman").await {
+        "pacman"
+    } else if cmd_exists("zypper").await {
+        "zypper"
+    } else {
+        "unknown"
+    };
+
+    if manager_name == "Homebrew" {
+        if install {
+            let _ = log_tx
+                .send("Homebrew kurulum betiği çalıştırılıyor (NONINTERACTIVE=1)...".into())
+                .await;
+            let child = Command::new("bash")
+                .args([
+                    "-c",
+                    r#"NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#,
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let status = stream_child_output(child, log_tx).await?;
+            if !status.success() {
+                return Err("Homebrew kurulumu başarısız oldu.".into());
+            }
+            return Ok("Homebrew başarıyla kuruldu.".into());
+        } else {
+            let _ = log_tx
+                .send("Homebrew kaldırma betiği çalıştırılıyor...".into())
+                .await;
+            let child = Command::new("bash")
+                .args([
+                    "-c",
+                    r#"NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/uninstall.sh)""#,
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let status = stream_child_output(child, log_tx).await?;
+            if !status.success() {
+                return Err("Homebrew kaldırma işlemi başarısız oldu.".into());
+            }
+            return Ok("Homebrew kaldırıldı.".into());
+        }
+    }
+
+    let cmd = match (manager_name, native, install) {
+        ("Flatpak", "apt", true) => {
+            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y flatpak && flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo"
+        }
+        ("Flatpak", "apt", false) => {
+            "DEBIAN_FRONTEND=noninteractive apt-get remove -y flatpak"
+        }
+        ("Flatpak", "dnf", true) => {
+            "dnf install -y flatpak && flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo"
+        }
+        ("Flatpak", "dnf", false) => "dnf remove -y flatpak",
+        ("Flatpak", "pacman", true) => {
+            "pacman -S --noconfirm flatpak && flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo"
+        }
+        ("Flatpak", "pacman", false) => "pacman -Rns --noconfirm flatpak",
+        ("Flatpak", "zypper", true) => {
+            "zypper --non-interactive install flatpak && flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo"
+        }
+        ("Flatpak", "zypper", false) => "zypper --non-interactive remove flatpak",
+
+        ("Snap", "apt", true) => {
+            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y snapd && systemctl enable --now snapd.socket"
+        }
+        ("Snap", "apt", false) => {
+            "systemctl disable --now snapd.socket snapd.service || true; DEBIAN_FRONTEND=noninteractive apt-get purge -y snapd"
+        }
+        ("Snap", "dnf", true) => {
+            "dnf install -y snapd && systemctl enable --now snapd.socket && ln -sf /var/lib/snapd/snap /snap"
+        }
+        ("Snap", "dnf", false) => {
+            "systemctl disable --now snapd.socket || true; dnf remove -y snapd"
+        }
+        ("Snap", "zypper", true) => {
+            "zypper --non-interactive install snapd && systemctl enable --now snapd.socket"
+        }
+        ("Snap", "zypper", false) => {
+            "systemctl disable --now snapd.socket || true; zypper --non-interactive remove snapd"
+        }
+
+        ("fwupd", "apt", true) => {
+            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y fwupd"
+        }
+        ("fwupd", "apt", false) => {
+            "DEBIAN_FRONTEND=noninteractive apt-get remove -y fwupd"
+        }
+        ("fwupd", "dnf", true) => "dnf install -y fwupd",
+        ("fwupd", "dnf", false) => "dnf remove -y fwupd",
+        ("fwupd", "pacman", true) => "pacman -S --noconfirm fwupd",
+        ("fwupd", "pacman", false) => "pacman -Rns --noconfirm fwupd",
+        ("fwupd", "zypper", true) => "zypper --non-interactive install fwupd",
+        ("fwupd", "zypper", false) => "zypper --non-interactive remove fwupd",
+
+        _ => {
+            return Err(format!(
+                "{} için bu dağıtımda ({}) otomatik {} komutu desteklenmiyor.",
+                manager_name,
+                native,
+                if install { "kurulum" } else { "kaldırma" }
+            ));
+        }
+    };
+
+    root.run_command(cmd, Some(log_tx)).await?;
+    Ok(format!(
+        "{} başarıyla {}.",
+        manager_name,
+        if install { "kuruldu" } else { "kaldırıldı" }
+    ))
+}
