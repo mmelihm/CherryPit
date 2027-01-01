@@ -646,7 +646,8 @@ impl Lang {
             "nl" => Some(Self::Nl),
             "da" | "dk" => Some(Self::Da),
             "nb" | "nn" | "no" => Some(Self::Nb),
-            "sv" | "se" => Some(Self::Sv),
+            "sv" => Some(Self::Sv),
+            "se" => Some(Self::Se),
             "fi" => Some(Self::Fi),
             "et" | "ee" => Some(Self::Et),
             "lt" => Some(Self::Lt),
@@ -876,6 +877,8 @@ pub enum MsgKey {
     MgrDescSnap,
     MgrDescHomebrew,
     MgrDescFwupd,
+    MgrDescRpmOstree,
+    MgrDescNixOS,
     ManagersSectionPkgs,
     ManagersSectionStores,
     ManagersSectionInstalled,
@@ -888,8 +891,7 @@ pub enum MsgKey {
     AutoMsg67,
     AutoMsg68,
     AutoMsg69,
-    AutoMsg70,
-    AutoMsg71,
+    SnapshotStarting,
     AutoMsg72,
     InstalledBadge,
     SearchBtn,
@@ -928,7 +930,16 @@ pub fn tr(lang: Lang, key: MsgKey) -> &'static str {
             MsgKey::AppTitle,
         ) => "CherryPit",
 
-
+        (Lang::Tr, MsgKey::SnapshotStarting) => {
+            "Güncelleme öncesi Timeshift yedeği oluşturuluyor..."
+        }
+        (Lang::En, MsgKey::SnapshotStarting) => {
+            "Creating a Timeshift snapshot before updates..."
+        }
+        (Lang::Tr, MsgKey::MgrDescRpmOstree) => "Değişmez sistem dağıtımı yöneticisi",
+        (Lang::En, MsgKey::MgrDescRpmOstree) => "Immutable system deployment manager",
+        (Lang::Tr, MsgKey::MgrDescNixOS) => "NixOS sistem yapılandırması ve üretimleri",
+        (Lang::En, MsgKey::MgrDescNixOS) => "NixOS system configuration and generations",
 
         (Lang::Tr, MsgKey::RepairDatabase) => "Veritabanını Onar",
         (Lang::En, MsgKey::RepairDatabase) => "Repair Database",
@@ -5769,90 +5780,6 @@ pub fn tr(lang: Lang, key: MsgKey) -> &'static str {
         (Lang::Udm, MsgKey::AutoMsg69) => "Быръемъёссэ выльдоно",
         (Lang::Kv, MsgKey::AutoMsg69) => "Бӧрйӧмъяс выльмӧдны",
         (Lang::Chm, MsgKey::AutoMsg69) => "Ойырымым уэмдаш",
-        (Lang::Tr, MsgKey::AutoMsg70) => "echo '[YEDEK] Timeshift anlık görüntüsü alınıyor...' && timeshift --create --comments 'CherryPit On-Guncelleme Yedegi'",
-        (Lang::En, MsgKey::AutoMsg70) => "echo '[YEDEK] Timeshift anlik goruntusu aliniyor...' && timeshift --create --comments 'CherryPit On-Guncelleme Yedegi'",
-        (Lang::Ru, MsgKey::AutoMsg70) => "echo '[YEDEK] Timeshift anlik goruntusu aliniyor...' && timeshift --create --comments 'CherryPit On-Guncelleme Yedegi'",
-        (Lang::De, MsgKey::AutoMsg70) => "echo '[YEDEK] Timeshift anlik goruntusu aliniyor...' && timeshift --create --comments 'CherryPit On-Guncelleme Yedegi'",
-        (Lang::Ja, MsgKey::AutoMsg70) => "echo '[YEDEK] Timeshift anlik goruntusu aliniyor...' && timeshift --create --comments 'CherryPit On-Guncelleme Yedegi'",
-        (Lang::Zh, MsgKey::AutoMsg70) => "echo '[YEDEK] Timeshift anlik goruntusu aliniyor...' && timeshift --create --comments 'CherryPit On-Guncelleme Yedegi'",
-        (Lang::Es, MsgKey::AutoMsg70) => "echo '[YEDEK] Timeshift anlik goruntusu aliniyor...' && timeshift --create --comments 'CherryPit On-Guncelleme Yedegi'",
-        (Lang::Hi, MsgKey::AutoMsg70) => "echo '[YEDEK] टाइमशिफ्ट anlik goruntusu aliniyor...' && timeshift --create --comments 'CherryPit On-Guncelleme Yedegi'",
-        (Lang::Fr, MsgKey::AutoMsg70) => "echo '[YEDEK] Timeshift anlik goruntusu aliniyor...' && timeshift --create --comments 'CherryPit On-Guncelleme Yedegi'",
-        (Lang::Ko, MsgKey::AutoMsg70) => "echo '[YEDEK] Timeshift anlik goruntusu aliniyor...' && timeshift --create --comments 'CherryPit On-Guncelleme Yedegi'",
-        (Lang::Ar, MsgKey::AutoMsg70) => "'Yedegi On-Guncelleme CherryPit' --comments --create timeshift && 'aliniyor... goruntusu anlik ﺷﻴﻔﺖ ﺗﺎﻳﻢ [YEDEK'] echo",
-        (Lang::Pt, MsgKey::AutoMsg70) => "echo '[YEDEK] Timeshift anlik goruntusu aliniyor...' && timeshift --create --comments 'CherryPit On-Guncelleme Yedegi'",
-        (Lang::Nl, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot wordt gemaakt...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Da, MsgKey::AutoMsg70) => "echo '[BACKUP] Opretter Timeshift-snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Nb, MsgKey::AutoMsg70) => "echo '[BACKUP] Oppretter Timeshift-øyeblikksbilde...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Sv, MsgKey::AutoMsg70) => "echo '[BACKUP] Skapar Timeshift-ögonblicksbild...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Fi, MsgKey::AutoMsg70) => "echo '[BACKUP] Luodaan Timeshift-tilannekuvaa...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Et, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshifti hetktõmmise loomine...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Lt, MsgKey::AutoMsg70) => "echo '[BACKUP] Kuriama Timeshift atsargine kopija...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Lv, MsgKey::AutoMsg70) => "echo '[BACKUP] Izveido Timeshift momentuzņēmumu...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Uk, MsgKey::AutoMsg70) => "echo '[BACKUP] Stvorennya znimka Timeshift...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Az, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Tk, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Uz, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Kk, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Ky, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Tt, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Ba, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Cv, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Sah, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Tyv, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Ug, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Gag, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Crh, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Hu, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Mn, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Bua, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Xal, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Se, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Udm, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Kv, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Chm, MsgKey::AutoMsg70) => "echo '[BACKUP] Timeshift snapshot...' && timeshift --create --comments 'CherryPit Pre-Update Backup'",
-        (Lang::Tr, MsgKey::AutoMsg71) => "echo '[{}] Güncelleniyor...' && {}",
-        (Lang::En, MsgKey::AutoMsg71) => "echo '[{}] Guncelleniyor...' && {}",
-        (Lang::Ru, MsgKey::AutoMsg71) => "echo '[{}] Guncelleniyor...' && {}",
-        (Lang::De, MsgKey::AutoMsg71) => "echo '[{}] Guncelleniyor...' && {}",
-        (Lang::Ja, MsgKey::AutoMsg71) => "echo '[{}] Guncelleniyor...' && {}",
-        (Lang::Zh, MsgKey::AutoMsg71) => "echo '[{}] Guncelleniyor...' && {}",
-        (Lang::Es, MsgKey::AutoMsg71) => "echo '[{}] Guncelleniyor...' && {}",
-        (Lang::Hi, MsgKey::AutoMsg71) => "echo '[{}] Guncelleniyor...' && {}",
-        (Lang::Fr, MsgKey::AutoMsg71) => "echo '[{}] Guncelleniyor...' && {}",
-        (Lang::Ko, MsgKey::AutoMsg71) => "echo '[{}] Guncelleniyor...' && {}",
-        (Lang::Ar, MsgKey::AutoMsg71) => "echo '[{}] Guncelleniyor...' && {}",
-        (Lang::Pt, MsgKey::AutoMsg71) => "echo '[{}] Guncelleniyor...' && {}",
-        (Lang::Nl, MsgKey::AutoMsg71) => "echo '[{}] Bijwerken...' && {}",
-        (Lang::Da, MsgKey::AutoMsg71) => "echo '[{}] Opdaterer...' && {}",
-        (Lang::Nb, MsgKey::AutoMsg71) => "echo '[{}] Oppdaterer...' && {}",
-        (Lang::Sv, MsgKey::AutoMsg71) => "echo '[{}] Uppdaterar...' && {}",
-        (Lang::Fi, MsgKey::AutoMsg71) => "echo '[{}] Paivitetaan...' && {}",
-        (Lang::Et, MsgKey::AutoMsg71) => "echo '[{}] Uuendamine...' && {}",
-        (Lang::Lt, MsgKey::AutoMsg71) => "echo '[{}] Atnaujinama...' && {}",
-        (Lang::Lv, MsgKey::AutoMsg71) => "echo '[{}] Atjaunina...' && {}",
-        (Lang::Uk, MsgKey::AutoMsg71) => "echo '[{}] Onovlennya...' && {}",
-        (Lang::Az, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Tk, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Uz, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Kk, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Ky, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Tt, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Ba, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Cv, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Sah, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Tyv, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Ug, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Gag, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Crh, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Hu, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Mn, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Bua, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Xal, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Se, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Udm, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Kv, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
-        (Lang::Chm, MsgKey::AutoMsg71) => "echo '[{}] Updating...' && {}",
         (Lang::Tr, MsgKey::AutoMsg72) => "[{}] Güncelleniyor...",
         (Lang::En, MsgKey::AutoMsg72) => "[{}] Updating...",
         (Lang::Ru, MsgKey::AutoMsg72) => "[{}] Обновление...",
@@ -6579,4 +6506,21 @@ pub fn tr_fmt(lang: Lang, key: MsgKey, args: &[&str]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Lang;
+    use std::collections::HashSet;
+
+    #[test]
+    fn supported_language_codes_are_unique_and_round_trip() {
+        let mut codes = HashSet::new();
+        for lang in Lang::ALL {
+            assert!(codes.insert(lang.code()), "duplicate language code: {}", lang.code());
+            assert_eq!(Lang::from_code(lang.code()), Some(lang));
+            assert!(!lang.safe_label().is_empty());
+            assert!(!lang.search_aliases().is_empty());
+        }
+    }
 }

@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux-tarballs:
+    name: Package ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - armv7-unknown-linux-gnueabihf
+          - riscv64gc-unknown-linux-gnu
+          - powerpc64le-unknown-linux-gnu
+          - s390x-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install cross
+        run: cargo install cross --version 0.2.5 --locked
+      - name: Build target binary
+        run: cross build --release --locked --target ${{ matrix.target }} -p updater-gui
+      - name: Package target binary
+        run: scripts/package-linux-tarball.sh "${{ matrix.target }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CherryPit-${{ matrix.target }}
+          path: dist/CherryPit-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  x86_64-appimage:
+    name: Package x86_64 AppImage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build AppImage
+        run: scripts/build-appimage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CherryPit-x86_64-AppImage
+          path: dist/CherryPit-x86_64.AppImage
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [linux-tarballs, x86_64-appimage]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" release-assets/* \
+            --title "CherryPit v$version" \
+            --generate-notes

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use updater_core::{AppDetailMetadata, AppSearchResult, RiskLevel, UpdateItem, UpdateProgress};
+use updater_core::{AppDetailMetadata, AppSearchResult, PrivilegedCommand, RiskLevel, UpdateItem, UpdateProgress};
 use updater_providers::{
     cherrypit_icon_path, clean_system_caches, detect_providers, fetch_app_detail_metadata,
     get_featured_apps, get_installed_applications, hold_package, install_application,
@@ -2573,7 +2573,12 @@ impl App {
                     };
                     let is_core_pm = matches!(
                         m.name.as_str(),
-                        "APT / dpkg" | "Pacman" | "DNF / RPM" | "Zypper"
+                        "APT / dpkg"
+                            | "Pacman"
+                            | "DNF / RPM"
+                            | "Zypper"
+                            | "rpm-ostree"
+                            | "NixOS"
                     );
                     let action_el: Element<'_, Message> = if is_core_pm {
                         self.txt("🔒 Sistem").size(11).into()
@@ -2814,12 +2819,23 @@ async fn execute_live_job(
             take_snapshot,
         } => {
             let providers = detect_providers().await;
-            let mut root_cmds = Vec::new();
+            let mut root_cmds: Vec<PrivilegedCommand> = Vec::new();
 
             if take_snapshot {
-                root_cmds.push(
-                    i18n::tr(i18n::Lang::load_saved_or_system(), i18n::MsgKey::AutoMsg70).to_string(),
-                );
+                let lang = i18n::Lang::load_saved_or_system();
+                let _ = log_tx
+                    .send(i18n::tr(lang, i18n::MsgKey::SnapshotStarting).to_string())
+                    .await;
+                root_cmds.push(PrivilegedCommand {
+                    program: "timeshift".into(),
+                    args: vec![
+                        "--create".into(),
+                        "--comments".into(),
+                        "CherryPit Pre-Update Backup".into(),
+                    ],
+                    env: Vec::new(),
+                    allow_failure: false,
+                });
             }
 
             for prov in &providers {
@@ -2829,16 +2845,21 @@ async fn execute_live_job(
                     .cloned()
                     .collect();
                 if !matching.is_empty() {
-                    if let Some(cmd) = prov.privileged_update_cmd(&matching) {
-                        let _ = log_tx.send(i18n::tr_fmt(i18n::Lang::load_saved_or_system(), i18n::MsgKey::AutoMsg71, &[&(prov.name()).to_string(), &(cmd).to_string()])).await;
-                        root_cmds.push(cmd);
+                    if let Some(commands) = prov.privileged_update_commands(&matching) {
+                        let lang = i18n::Lang::load_saved_or_system();
+                        for cmd in commands {
+                            let progress =
+                                i18n::tr_fmt(lang, i18n::MsgKey::AutoMsg72, &[prov.name()]);
+                            let _ = log_tx.send(format!("{progress} {cmd}")).await;
+                            root_cmds.push(cmd);
+                        }
                     }
                 }
             }
 
             if !root_cmds.is_empty() {
                 job.root
-                    .run_command(&root_cmds.join(" && "), Some(log_tx.clone()))
+                    .run_privileged_commands(&root_cmds, Some(log_tx.clone()))
                     .await?;
             }
 
@@ -2853,6 +2874,7 @@ async fn execute_live_job(
                     }
                 });
 
+                let mut apply_error = None;
                 for prov in providers {
                     if job.cancel_flag.load(Ordering::SeqCst) {
                         break;
@@ -2862,15 +2884,21 @@ async fn execute_live_job(
                         .filter(|i| i.provider_name == prov.name())
                         .cloned()
                         .collect();
-                    if !matching.is_empty() && prov.privileged_update_cmd(&matching).is_none() {
+                    if !matching.is_empty() && prov.privileged_update_commands(&matching).is_none() {
                         let _ = log_tx
-                            .send(i18n::tr_fmt(i18n::Lang::load_saved_or_system(), i18n::MsgKey::AutoMsg72, &[&(prov.name()).to_string()]))
+                            .send(i18n::tr_fmt(i18n::Lang::load_saved_or_system(), i18n::MsgKey::AutoMsg72, &[prov.name()]))
                             .await;
-                        let _ = prov.apply_updates(&matching, prog_tx.clone()).await;
+                        if let Err(error) = prov.apply_updates(&matching, prog_tx.clone()).await {
+                            apply_error = Some(error.to_string());
+                            break;
+                        }
                     }
                 }
                 drop(prog_tx);
                 let _ = bridge.await;
+                if let Some(error) = apply_error {
+                    return Err(error);
+                }
             }
             Ok(())
         }
@@ -2946,6 +2974,8 @@ async fn collect_managers_overview() -> (Vec<ManagerInfo>, usize, usize) {
         ("Pacman", i18n::MsgKey::MgrDescPacman, &["pacman"], &["-Qq"]),
         ("DNF / RPM", i18n::MsgKey::MgrDescDnf, &["rpm", "dnf"], &["-qa"]),
         ("Zypper", i18n::MsgKey::MgrDescZypper, &["zypper"], &["se", "--installed-only", "-t", "package"]),
+        ("rpm-ostree", i18n::MsgKey::MgrDescRpmOstree, &["rpm-ostree"], &["status"]),
+        ("NixOS", i18n::MsgKey::MgrDescNixOS, &["nixos-rebuild"], &["list-generations"]),
         ("Flatpak", i18n::MsgKey::MgrDescFlatpak, &["flatpak"], &["list", "--app", "--columns=application"]),
         ("Snap", i18n::MsgKey::MgrDescSnap, &["snap"], &["list"]),
         ("Homebrew", i18n::MsgKey::MgrDescHomebrew, &["brew"], &["list", "--formula"]),

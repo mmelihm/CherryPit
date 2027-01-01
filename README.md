@@ -23,9 +23,24 @@
 - **101-Language Internationalization (i18n), Searchable Language Picker & RTL Support:** Instant runtime language switching with live keyword filtering across **101 languages** — including major world languages, **Arabic/Uyghur RTL**, and the complete **Ural-Altaic language family** (Turkic, Mongolic, Tungusic-Manchu, Uralic/Finno-Ugric & Samoyedic, and Korean-Japonic, covering autonomous and endangered dialects).
 - **Root-Aware Snap Updates:** Automatic privilege escalation (`sudo -n` / `pkexec`) for Snap refreshes alongside APT, Pacman, AUR, DNF, Zypper, Flatpak, and fwupd.
 
-## Release Highlights — v2.1.0
+### Distribution support
+
+The updater detects APT (Debian/Ubuntu), Pacman/AUR (Arch), DNF (Fedora/RHEL-family), Zypper (openSUSE), `rpm-ostree` (Fedora Silverblue/Bazzite), and NixOS channel or flake configurations. On rpm-ostree systems, CherryPit avoids using DNF for system updates. NixOS channel mode offers a channel refresh/rebuild candidate when channels are configured; it does not determine whether the resulting system closure differs before applying it.
+
+Automated CI runs unit tests on Ubuntu 24.04 and cross-compiles the six release targets listed below. Silverblue, Bazzite, and NixOS have not been validated in live VMs in this project environment; support for those systems should be treated as unverified until tested on the target installation. This list is not a guarantee of compatibility with every Linux distribution.
+
+## Release Highlights — v2.3.0
 
 ### What's New
+- **Multi-architecture Linux builds:** Release assets target x86_64, ARM64, ARMv7, RISC-V 64-bit, PowerPC 64-bit little-endian, and IBM Z. The x86_64 AppImage remains available; other targets are distributed as architecture-specific tarballs.
+- **Safer privileged operations:** System commands are passed as executable arguments rather than shell strings, and failures are surfaced.
+- **Expanded system update providers:** Added rpm-ostree support for Silverblue/Bazzite and NixOS channel/flake update flows.
+
+## Previous Release — v2.2.0
+- **One-click package manager setup:** Install or remove Flatpak, Snap, fwupd, and Homebrew from the Managers page, with automatic repository setup where supported.
+- **Core package manager protection:** A lock indicator prevents accidental removal of the distribution's native package manager.
+
+## Previous Release — v2.1.0
 - **101-Language Internationalization (i18n) & Full Ural-Altaic Support:** Expanded from 12 to **101 languages**, covering major world languages, **Arabic & Uyghur Right-to-Left (RTL)** layouts, and the complete **Ural-Altaic language family** (Turkic, Mongolic, Tungusic–Manchu, Uralic/Finno-Ugric & Samoyedic, and Korean–Japonic — including autonomous and endangered dialects).
 - **Searchable & Scrollable Sidebar Language Picker:** Replaced the static dropdown with an instant keyword-filtering language selector (`name` or `ISO code`).
 - **Complete UI Localization:** Eliminated remaining hardcoded status strings (`Installed`, `Installing`, provider badges, and firmware labels) across all language dictionaries.
@@ -43,12 +58,27 @@
 
 </details>
 
-## Quick Start (Portable AppImage — Runs on Any Linux Distro)
+## Downloads
+
+The GitHub Releases page provides an x86_64 AppImage and architecture-specific tarballs. Download the asset matching the machine's architecture:
+
+| Architecture | Release asset |
+|---|---|
+| x86_64 | `CherryPit-x86_64.AppImage` or `CherryPit-x86_64-unknown-linux-gnu.tar.gz` |
+| ARM64 | `CherryPit-aarch64-unknown-linux-gnu.tar.gz` |
+| ARMv7 (32-bit ARM hard-float) | `CherryPit-armv7-unknown-linux-gnueabihf.tar.gz` |
+| RISC-V 64-bit | `CherryPit-riscv64gc-unknown-linux-gnu.tar.gz` |
+| PowerPC 64-bit little-endian | `CherryPit-powerpc64le-unknown-linux-gnu.tar.gz` |
+| IBM Z | `CherryPit-s390x-unknown-linux-gnu.tar.gz` |
+
+For an x86_64 AppImage:
 
 Download `CherryPit-x86_64.AppImage` from the Releases page and run it with zero installation:
 
     chmod +x CherryPit-x86_64.AppImage
     ./CherryPit-x86_64.AppImage
+
+For a tarball, extract it and run `usr/bin/cherrypit`; per-user installation commands are included in `README-INSTALL.txt`. Tarballs contain dynamically linked GNU/Linux binaries; install the matching architecture's system GUI libraries if they are missing.
 
 ## Building from Source
 
@@ -59,6 +89,11 @@ Download `CherryPit-x86_64.AppImage` from the Releases page and run it with zero
 To package a standalone AppImage locally:
 
     ./scripts/build-appimage.sh
+
+To cross-build one of the listed GNU/Linux targets, install Docker and `cross` (`cargo install cross --version 0.2.5 --locked`), then run:
+
+    cross build --release --locked --target aarch64-unknown-linux-gnu -p updater-gui
+    scripts/package-linux-tarball.sh aarch64-unknown-linux-gnu
 
 ## License
 

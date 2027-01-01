@@ -62,6 +62,52 @@ pub enum UpdateProgress {
     Stage(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivilegedCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub allow_failure: bool,
+}
+
+impl PrivilegedCommand {
+    pub fn new<I, S>(program: impl Into<String>, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+            env: Vec::new(),
+            allow_failure: false,
+        }
+    }
+
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn allow_failure(mut self) -> Self {
+        self.allow_failure = true;
+        self
+    }
+}
+
+impl std::fmt::Display for PrivilegedCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (key, value) in &self.env {
+            write!(f, "{key}={value} ")?;
+        }
+        write!(f, "{}", self.program)?;
+        for arg in &self.args {
+            write!(f, " {arg:?}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum ProviderError {
     #[error("Komut çalıştırılamadı: {0}")]
@@ -77,7 +123,7 @@ pub trait UpdateProvider: Send + Sync {
     fn name(&self) -> &'static str;
     async fn is_available(&self) -> bool;
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, ProviderError>;
-    fn privileged_update_cmd(&self, _items: &[UpdateItem]) -> Option<String> {
+    fn privileged_update_commands(&self, _items: &[UpdateItem]) -> Option<Vec<PrivilegedCommand>> {
         None
     }
     async fn apply_updates(

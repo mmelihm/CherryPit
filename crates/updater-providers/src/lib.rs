@@ -5,13 +5,35 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex, Semaphore};
 use updater_core::{
-    AppDetailMetadata, AppSearchResult, AppSourceOption, ProviderError, RiskLevel, UpdateItem,
-    UpdateProgress, UpdateProvider,
+    AppDetailMetadata, AppSearchResult, AppSourceOption, PrivilegedCommand, ProviderError,
+    RiskLevel, UpdateItem, UpdateProgress, UpdateProvider,
 };
+mod providers;
+
+pub use providers::{is_nixos_host, NixOSProvider, RpmOstreeProvider};
+
+async fn read_command_stream<R>(
+    stream: R,
+    log_tx: Option<mpsc::Sender<String>>,
+) -> Result<String, String>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut collected = String::new();
+    let mut reader = BufReader::new(stream).lines();
+    while let Some(line) = reader.next_line().await.map_err(|error| error.to_string())? {
+        collected.push_str(&line);
+        collected.push('\n');
+        if let Some(tx) = &log_tx {
+            let _ = tx.send(line).await;
+        }
+    }
+    Ok(collected)
+}
 
 pub async fn cmd_exists(cmd: &str) -> bool {
     Command::new("which")
@@ -365,25 +387,68 @@ pub async fn pick_local_package_file() -> Option<String> {
 }
 
 async fn stream_child_output(mut child: tokio::process::Child, log_tx: mpsc::Sender<String>) -> Result<std::process::ExitStatus, String> {
-    if let Some(stdout) = child.stdout.take() {
-        let tx = log_tx.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                let _ = tx.send(line).await;
-            }
-        });
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Komut stdout akışı başlatılamadı.".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Komut stderr akışı başlatılamadı.".to_string())?;
+    let (stdout_result, stderr_result) = tokio::join!(
+        read_command_stream(stdout, Some(log_tx.clone())),
+        read_command_stream(stderr, Some(log_tx))
+    );
+    if let Err(error) = stdout_result {
+        let _ = child.kill().await;
+        return Err(error);
     }
-    if let Some(stderr) = child.stderr.take() {
-        let tx = log_tx.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                let _ = tx.send(line).await;
-            }
-        });
+    if let Err(error) = stderr_result {
+        let _ = child.kill().await;
+        return Err(error);
     }
     child.wait().await.map_err(|e| e.to_string())
+}
+
+async fn stream_child_progress(
+    mut child: tokio::process::Child,
+    progress_tx: mpsc::Sender<UpdateProgress>,
+) -> Result<std::process::ExitStatus, String> {
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Komut stdout akışı başlatılamadı.".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Komut stderr akışı başlatılamadı.".to_string())?;
+    let (stdout_result, stderr_result) = tokio::join!(
+        forward_progress(stdout, progress_tx.clone()),
+        forward_progress(stderr, progress_tx)
+    );
+    if let Err(error) = stdout_result {
+        let _ = child.kill().await;
+        return Err(error);
+    }
+    if let Err(error) = stderr_result {
+        let _ = child.kill().await;
+        return Err(error);
+    }
+    child.wait().await.map_err(|error| error.to_string())
+}
+
+async fn forward_progress<R>(
+    stream: R,
+    progress_tx: mpsc::Sender<UpdateProgress>,
+) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut reader = BufReader::new(stream).lines();
+    while let Some(line) = reader.next_line().await.map_err(|error| error.to_string())? {
+        let _ = progress_tx.send(UpdateProgress::Log(line)).await;
+    }
+    Ok(())
 }
 
 pub async fn install_local_package_file(
@@ -393,27 +458,43 @@ pub async fn install_local_package_file(
 ) -> Result<String, String> {
     let lower = file_path.to_lowercase();
     if lower.ends_with(".deb") {
-        root.run_command(
-            &format!("DEBIAN_FRONTEND=noninteractive TERM=dumb apt-get -o Dpkg::Use-Pty=0 install -y '{}'", file_path),
-            Some(log_tx),
+        let command = PrivilegedCommand::new(
+            "apt-get",
+            [
+                "-o",
+                "Dpkg::Use-Pty=0",
+                "install",
+                "-y",
+                "--",
+                file_path,
+            ],
         )
-        .await?;
+        .with_env("DEBIAN_FRONTEND", "noninteractive")
+        .with_env("TERM", "dumb");
+        root.run_privileged_commands(&[command], Some(log_tx)).await?;
         Ok("Yerel .deb paketi bağımlılıklarıyla birlikte kuruldu.".into())
     } else if lower.ends_with(".rpm") {
         if cmd_exists("dnf").await {
-            root.run_command(&format!("dnf install -y '{}'", file_path), Some(log_tx))
-                .await?;
+            let command =
+                PrivilegedCommand::new("dnf", ["install", "-y", "--", file_path]);
+            root.run_privileged_commands(&[command], Some(log_tx)).await?;
         } else {
-            root.run_command(
-                &format!("zypper --non-interactive install --allow-unsigned-rpm '{}'", file_path),
-                Some(log_tx),
-            )
-            .await?;
+            let command = PrivilegedCommand::new(
+                "zypper",
+                [
+                    "--non-interactive",
+                    "install",
+                    "--allow-unsigned-rpm",
+                    "--",
+                    file_path,
+                ],
+            );
+            root.run_privileged_commands(&[command], Some(log_tx)).await?;
         }
         Ok("Yerel .rpm paketi kuruldu.".into())
     } else if lower.ends_with(".pkg.tar.zst") || lower.ends_with(".pkg.tar.xz") {
-        root.run_command(&format!("pacman -U --noconfirm '{}'", file_path), Some(log_tx))
-            .await?;
+        let command = PrivilegedCommand::new("pacman", ["-U", "--noconfirm", "--", file_path]);
+        root.run_privileged_commands(&[command], Some(log_tx)).await?;
         Ok("Yerel Arch paketi kuruldu.".into())
     } else if lower.ends_with(".flatpakref") || lower.ends_with(".flatpak") {
         let mut child = Command::new("flatpak")
@@ -438,9 +519,23 @@ pub async fn install_local_package_file(
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone)]
+enum PrivilegeAuth {
+    Root,
+    SudoCached,
+    SudoPassword(String),
+    Polkit,
+}
+
+#[derive(Clone, Default)]
 pub struct RootSession {
-    password: Arc<Mutex<Option<String>>>,
+    auth: Arc<Mutex<Option<PrivilegeAuth>>>,
+}
+
+impl std::fmt::Debug for RootSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("RootSession").finish_non_exhaustive()
+    }
 }
 
 impl RootSession {
@@ -449,7 +544,7 @@ impl RootSession {
     }
 
     pub async fn authenticate(&self) -> Result<(), String> {
-        let mut guard = self.password.lock().await;
+        let mut guard = self.auth.lock().await;
         if guard.is_some() {
             return Ok(());
         }
@@ -458,24 +553,46 @@ impl RootSession {
             .arg("-u")
             .output()
             .await
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .map(|output| {
+                output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "0"
+            })
             .unwrap_or(false);
         if is_root {
-            *guard = Some(String::new());
+            *guard = Some(PrivilegeAuth::Root);
             return Ok(());
         }
 
-        let sudo_cached = Command::new("sudo")
-            .args(["-n", "true"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if sudo_cached {
-            *guard = Some(String::new());
+        let has_sudo = cmd_exists("sudo").await;
+        if has_sudo {
+            let sudo_cached = Command::new("sudo")
+                .args(["-n", "true"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if sudo_cached {
+                *guard = Some(PrivilegeAuth::SudoCached);
+                return Ok(());
+            }
+        }
+
+        if !has_sudo && cmd_exists("pkexec").await {
+            let status = Command::new("pkexec")
+                .arg("true")
+                .status()
+                .await
+                .map_err(|error| error.to_string())?;
+            if !status.success() {
+                return Err("Polkit yetkilendirmesi iptal edildi veya başarısız oldu.".into());
+            }
+            *guard = Some(PrivilegeAuth::Polkit);
             return Ok(());
+        }
+
+        if !has_sudo {
+            return Err("Sistem yöneticisi için sudo veya pkexec bulunamadı.".into());
         }
 
         let prompt = "CherryPit sistem yönetimi için yönetici şifrenizi girin:";
@@ -500,15 +617,15 @@ impl RootSession {
             }
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         } else if cmd_exists("pkexec").await {
-            let out = Command::new("pkexec")
-                .args(["sh", "-c", "printf '%s\n' 'Yetki doğrulandı'"])
-                .output()
+            let status = Command::new("pkexec")
+                .arg("true")
+                .status()
                 .await
                 .map_err(|e| e.to_string())?;
-            if !out.status.success() {
+            if !status.success() {
                 return Err("Polkit yetkilendirmesi iptal edildi veya başarısız oldu.".into());
             }
-            *guard = Some(String::new());
+            *guard = Some(PrivilegeAuth::Polkit);
             return Ok(());
         } else {
             return Err("Grafik şifre penceresi (zenity/kdialog/pkexec) bulunamadı.".into());
@@ -530,74 +647,116 @@ impl RootSession {
             return Err("Girilen yönetici şifresi hatalı.".into());
         }
 
-        *guard = Some(pwd);
+        *guard = Some(PrivilegeAuth::SudoPassword(pwd));
         Ok(())
     }
 
-    pub async fn run_command(
+    pub async fn run_privileged_commands(
         &self,
-        shell_cmd: &str,
+        commands: &[PrivilegedCommand],
         log_tx: Option<mpsc::Sender<String>>,
     ) -> Result<String, String> {
-        self.authenticate().await?;
-        let pwd = self.password.lock().await.clone().unwrap_or_default();
-
-        let mut cmd = if pwd.is_empty() {
-            let mut c = Command::new("sudo");
-            c.args(["-n", "sh", "-c", shell_cmd]);
-            c
-        } else {
-            let mut c = Command::new("sudo");
-            c.args(["-S", "-p", "", "sh", "-c", shell_cmd]);
-            c
-        };
-
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-
-        if !pwd.is_empty() {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(format!("{}\n", pwd).as_bytes()).await;
-            }
+        if commands.is_empty() {
+            return Ok(String::new());
         }
 
+        self.authenticate().await?;
+        let auth = self
+            .auth
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "Yönetici yetkisi doğrulanmadı.".to_string())?;
         let mut collected = String::new();
 
-        if let Some(stdout) = child.stdout.take() {
-            let tx = log_tx.clone();
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                collected.push_str(&line);
-                collected.push('\n');
-                if let Some(t) = &tx {
-                    let _ = t.send(line).await;
+        for command in commands {
+            let mut runner = match &auth {
+                PrivilegeAuth::Root => Command::new(&command.program),
+                PrivilegeAuth::SudoCached => {
+                    let mut runner = Command::new("sudo");
+                    runner.args(["-n", "env"]);
+                    runner
+                }
+                PrivilegeAuth::SudoPassword(_) => {
+                    let mut runner = Command::new("sudo");
+                    runner.args(["-S", "-p", "", "env"]);
+                    runner
+                }
+                PrivilegeAuth::Polkit => {
+                    let mut runner = Command::new("pkexec");
+                    runner.arg("env");
+                    runner
+                }
+            };
+            if !matches!(&auth, PrivilegeAuth::Root) {
+                for (key, value) in &command.env {
+                    runner.arg(format!("{key}={value}"));
+                }
+                runner.arg(&command.program);
+            } else {
+                for (key, value) in &command.env {
+                    runner.env(key, value);
                 }
             }
-        }
+            runner
+                .args(&command.args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
 
-        if let Some(stderr) = child.stderr.take() {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if !line.trim().is_empty() {
-                    collected.push_str(&line);
-                    collected.push('\n');
-                    if let Some(t) = &log_tx {
-                        let _ = t.send(line).await;
-                    }
+            let mut child = runner.spawn().map_err(|error| error.to_string())?;
+            if let PrivilegeAuth::SudoPassword(password) = &auth {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin
+                        .write_all(format!("{password}\n").as_bytes())
+                        .await
+                        .map_err(|error| error.to_string())?;
                 }
             }
-        }
 
-        let status = child.wait().await.map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("Komut hata koduyla sonlandı: {}", collected.trim()));
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "Komut stdout akışı başlatılamadı.".to_string())?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| "Komut stderr akışı başlatılamadı.".to_string())?;
+            let (stdout, stderr) = tokio::join!(
+                read_command_stream(stdout, log_tx.clone()),
+                read_command_stream(stderr, log_tx.clone())
+            );
+            let stdout = match stdout {
+                Ok(output) => output,
+                Err(error) => {
+                    let _ = child.kill().await;
+                    return Err(error);
+                }
+            };
+            let stderr = match stderr {
+                Ok(output) => output,
+                Err(error) => {
+                    let _ = child.kill().await;
+                    return Err(error);
+                }
+            };
+            collected.push_str(&stdout);
+            collected.push_str(&stderr);
+
+            let status = child.wait().await.map_err(|error| error.to_string())?;
+            if !status.success() && !command.allow_failure {
+                return Err(format!(
+                    "Komut {} hata koduyla sonlandı ({}): {}",
+                    command.program,
+                    status.code().map_or_else(|| "signal".into(), |code| code.to_string()),
+                    collected.trim()
+                ));
+            }
         }
 
         Ok(collected)
     }
+
 }
 
 async fn get_installed_ids() -> HashSet<String> {
@@ -1468,29 +1627,67 @@ pub async fn repair_package_locks_and_state(root: &RootSession) -> Result<String
     let mut root_steps = Vec::new();
 
     if cmd_exists("dpkg").await || cmd_exists("apt-get").await {
+        root_steps.push(PrivilegedCommand::new(
+            "rm",
+            [
+                "-f",
+                "--",
+                "/var/lib/dpkg/lock-frontend",
+                "/var/lib/dpkg/lock",
+                "/var/cache/apt/archives/lock",
+                "/var/lib/apt/lists/lock",
+            ],
+        ));
+        root_steps.push(PrivilegedCommand::new("dpkg", ["--configure", "-a"]));
         root_steps.push(
-            "rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock /var/lib/apt/lists/lock && dpkg --configure -a && DEBIAN_FRONTEND=noninteractive apt-get install -f -y"
-                .to_string(),
+            PrivilegedCommand::new("apt-get", ["install", "-f", "-y"])
+                .with_env("DEBIAN_FRONTEND", "noninteractive"),
         );
         actions.push("APT/dpkg kilitleri ve yarım kalan yapılandırmalar onarıldı");
     }
 
     if cmd_exists("pacman").await {
-        root_steps.push("rm -f /var/lib/pacman/db.lck".to_string());
+        root_steps.push(PrivilegedCommand::new(
+            "rm",
+            ["-f", "--", "/var/lib/pacman/db.lck"],
+        ));
         actions.push("Pacman veritabanı kilidi (db.lck) temizlendi");
     }
 
     if cmd_exists("dnf").await {
-        root_steps.push("rm -f /var/cache/dnf/*.lock /run/dnf.pid".to_string());
+        root_steps.push(PrivilegedCommand::new(
+            "find",
+            [
+                "/var/cache/dnf",
+                "-maxdepth",
+                "1",
+                "-type",
+                "f",
+                "-name",
+                "*.lock",
+                "-delete",
+            ],
+        ));
+        root_steps.push(PrivilegedCommand::new("rm", ["-f", "--", "/run/dnf.pid"]));
         actions.push("DNF kilit dosyaları temizlendi");
     }
 
     if !root_steps.is_empty() {
-        root.run_command(&root_steps.join(" && "), None).await?;
+        root.run_privileged_commands(&root_steps, None).await?;
     }
 
     if cmd_exists("flatpak").await {
-        let _ = Command::new("flatpak").args(["repair", "--user"]).output().await;
+        let output = Command::new("flatpak")
+            .args(["repair", "--user"])
+            .output()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(format!(
+                "Flatpak deposu onarılamadı: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
         actions.push("Flatpak deposu doğrulandı");
     }
 
@@ -1523,23 +1720,12 @@ pub async fn install_application(
                 }
             }
 
-            let cmd_str = format!("flatpak install -y flathub {}", pkg_name);
-            let child = if cmd_exists("script").await {
-                Command::new("script")
-                    .args(["-qefc", &cmd_str, "/dev/null"])
-                    .env("TERM", "xterm")
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(|e| e.to_string())?
-            } else {
-                Command::new("flatpak")
-                    .args(["install", "-y", "flathub", pkg_name])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(|e| e.to_string())?
-            };
+            let child = Command::new("flatpak")
+                .args(["install", "-y", "flathub", pkg_name])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
             let mut status = stream_child_output(child, log_tx.clone()).await?;
 
             if !status.success() {
@@ -1558,23 +1744,12 @@ pub async fn install_application(
                     .stderr(Stdio::null())
                     .status()
                     .await;
-                let user_cmd = format!("flatpak install -y --user flathub {}", pkg_name);
-                let user_child = if cmd_exists("script").await {
-                    Command::new("script")
-                        .args(["-qefc", &user_cmd, "/dev/null"])
-                        .env("TERM", "xterm")
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn()
-                        .map_err(|e| e.to_string())?
-                } else {
-                    Command::new("flatpak")
-                        .args(["install", "-y", "--user", "flathub", pkg_name])
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn()
-                        .map_err(|e| e.to_string())?
-                };
+                let user_child = Command::new("flatpak")
+                    .args(["install", "-y", "--user", "flathub", pkg_name])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
                 status = stream_child_output(user_child, log_tx).await?;
             }
             if !status.success() {
@@ -1586,22 +1761,29 @@ pub async fn install_application(
             if let Some(total) = fetch_package_download_bytes("APT", pkg_name).await {
                 let _ = log_tx.send(format!("__TOTAL_BYTES__:{}", total)).await;
             }
-            root.run_command(
-                &format!("DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Use-Pty=0 -o APT::Status-Fd=1 install -y {}", pkg_name),
-                Some(log_tx),
+            let command = PrivilegedCommand::new(
+                "apt-get",
+                [
+                    "-o",
+                    "Dpkg::Use-Pty=0",
+                    "-o",
+                    "APT::Status-Fd=1",
+                    "install",
+                    "-y",
+                    "--",
+                    pkg_name,
+                ],
             )
-            .await?;
+            .with_env("DEBIAN_FRONTEND", "noninteractive");
+            root.run_privileged_commands(&[command], Some(log_tx)).await?;
             Ok(format!("{} (APT) başarıyla kuruldu.", pkg_name))
         }
         "Pacman" => {
             if let Some(total) = fetch_package_download_bytes("Pacman", pkg_name).await {
                 let _ = log_tx.send(format!("__TOTAL_BYTES__:{}", total)).await;
             }
-            root.run_command(
-                &format!("pacman -S --noconfirm {}", pkg_name),
-                Some(log_tx),
-            )
-            .await?;
+            let command = PrivilegedCommand::new("pacman", ["-S", "--noconfirm", "--", pkg_name]);
+            root.run_privileged_commands(&[command], Some(log_tx)).await?;
             Ok(format!("{} (Pacman) başarıyla kuruldu.", pkg_name))
         }
         "AUR" => {
@@ -1626,27 +1808,25 @@ pub async fn install_application(
             if let Some(total) = fetch_package_download_bytes("DNF", pkg_name).await {
                 let _ = log_tx.send(format!("__TOTAL_BYTES__:{}", total)).await;
             }
-            root.run_command(&format!("dnf install -y {}", pkg_name), Some(log_tx))
-                .await?;
+            let command = PrivilegedCommand::new("dnf", ["install", "-y", "--", pkg_name]);
+            root.run_privileged_commands(&[command], Some(log_tx)).await?;
             Ok(format!("{} (DNF) başarıyla kuruldu.", pkg_name))
         }
         "Zypper" => {
             if let Some(total) = fetch_package_download_bytes("Zypper", pkg_name).await {
                 let _ = log_tx.send(format!("__TOTAL_BYTES__:{}", total)).await;
             }
-            root.run_command(
-                &format!("zypper --non-interactive install {}", pkg_name),
-                Some(log_tx),
-            )
-            .await?;
+            let command =
+                PrivilegedCommand::new("zypper", ["--non-interactive", "install", "--", pkg_name]);
+            root.run_privileged_commands(&[command], Some(log_tx)).await?;
             Ok(format!("{} (Zypper) başarıyla kuruldu.", pkg_name))
         }
         "Snap" => {
             if let Some(total) = fetch_package_download_bytes("Snap", pkg_name).await {
                 let _ = log_tx.send(format!("__TOTAL_BYTES__:{}", total)).await;
             }
-            root.run_command(&format!("snap install {}", pkg_name), Some(log_tx))
-                .await?;
+            let command = PrivilegedCommand::new("snap", ["install", pkg_name]);
+            root.run_privileged_commands(&[command], Some(log_tx)).await?;
             Ok(format!("{} (Snap) başarıyla kuruldu.", pkg_name))
         }
         _ => Err("Desteklenmeyen kaynak.".into()),
@@ -1673,46 +1853,67 @@ pub async fn remove_application(
             if !status.success() {
                 return Err(format!("Flatpak kaldırma başarısız: {}", pkg_name));
             }
-            let _ = Command::new("flatpak").args(["uninstall", "--unused", "-y"]).output().await;
+            let output = Command::new("flatpak")
+                .args(["uninstall", "--unused", "-y"])
+                .output()
+                .await
+                .map_err(|error| error.to_string())?;
+            if !output.status.success() {
+                return Err(format!(
+                    "{} kaldırıldı fakat kullanılmayan Flatpak bileşenleri temizlenemedi: {}",
+                    pkg_name,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
             Ok(format!("{} ve artıkları tamamen kaldırıldı.", pkg_name))
         }
         "APT" => {
             let _ = log_tx.send("Paket, yapılandırma dosyaları (purge) ve yetim bağımlılıklar (autoremove) temizleniyor...".into()).await;
-            root.run_command(
-                &format!("DEBIAN_FRONTEND=noninteractive TERM=dumb apt-get -o Dpkg::Use-Pty=0 purge -y --auto-remove {}", pkg_name),
-                Some(log_tx),
+            let command = PrivilegedCommand::new(
+                "apt-get",
+                [
+                    "-o",
+                    "Dpkg::Use-Pty=0",
+                    "purge",
+                    "-y",
+                    "--auto-remove",
+                    "--",
+                    pkg_name,
+                ],
             )
-            .await?;
+            .with_env("DEBIAN_FRONTEND", "noninteractive")
+            .with_env("TERM", "dumb");
+            root.run_privileged_commands(&[command], Some(log_tx)).await?;
             Ok(format!("{} ve kullanılmayan bağımlılıkları (APT) tamamen silindi.", pkg_name))
         }
         "Pacman" | "AUR" => {
             let _ = log_tx.send("Paket, yapılandırma dosyaları ve yetim bağımlılıklar (-Rns) siliniyor...".into()).await;
-            root.run_command(
-                &format!("pacman -Rns --noconfirm {}", pkg_name),
-                Some(log_tx),
-            )
-            .await?;
+            let command = PrivilegedCommand::new(
+                "pacman",
+                ["-Rns", "--noconfirm", "--", pkg_name],
+            );
+            root.run_privileged_commands(&[command], Some(log_tx)).await?;
             Ok(format!("{} ve bağımlılıkları kaldırıldı.", pkg_name))
         }
         "DNF" => {
-            root.run_command(
-                &format!("dnf remove -y {} && dnf autoremove -y", pkg_name),
-                Some(log_tx),
-            )
-            .await?;
+            let commands = [
+                PrivilegedCommand::new("dnf", ["remove", "-y", "--", pkg_name]),
+                PrivilegedCommand::new("dnf", ["autoremove", "-y"]),
+            ];
+            root.run_privileged_commands(&commands, Some(log_tx)).await?;
             Ok(format!("{} ve yetim bağımlılıkları (DNF) kaldırıldı.", pkg_name))
         }
         "Zypper" => {
-            root.run_command(
-                &format!("zypper --non-interactive remove --clean-deps {}", pkg_name),
-                Some(log_tx),
-            )
-            .await?;
+            let command = PrivilegedCommand::new(
+                "zypper",
+                ["--non-interactive", "remove", "--clean-deps", "--", pkg_name],
+            );
+            root.run_privileged_commands(&[command], Some(log_tx)).await?;
             Ok(format!("{} ve kullanılmayan bağımlılıkları (Zypper) kaldırıldı.", pkg_name))
         }
         "Snap" => {
-            root.run_command(&format!("snap remove --purge {}", pkg_name), Some(log_tx))
-                .await?;
+            let command = PrivilegedCommand::new("snap", ["remove", "--purge", pkg_name]);
+            root.run_privileged_commands(&[command], Some(log_tx)).await?;
             Ok(format!("{} (Snap) anlık görüntü artıkları olmadan silindi.", pkg_name))
         }
         _ => Err("Desteklenmeyen kaynak.".into()),
@@ -1736,11 +1937,18 @@ pub fn launch_application(provider: &str, pkg_name: &str) {
                 .spawn();
         }
         _ => {
-            let _ = std::process::Command::new("sh")
-                .args(["-c", &format!("gtk-launch {} 2>/dev/null || nohup {} >/dev/null 2>&1 &", pkg_name, pkg_name)])
+            if std::process::Command::new("gtk-launch")
+                .arg(pkg_name)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn()
+                .is_err()
+            {
+                let _ = std::process::Command::new(pkg_name)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
         }
     }
 }
@@ -1748,25 +1956,42 @@ pub fn launch_application(provider: &str, pkg_name: &str) {
 pub async fn sync_all_repositories(root: &RootSession) -> Result<String, String> {
     let mut cmds = Vec::new();
     if cmd_exists("apt-get").await {
-        cmds.push("apt-get update");
+        cmds.push(PrivilegedCommand::new("apt-get", ["update"]));
     }
     if cmd_exists("pacman").await {
-        cmds.push("pacman -Sy");
+        cmds.push(PrivilegedCommand::new("pacman", ["-Sy"]));
     }
-    if cmd_exists("dnf").await {
-        cmds.push("dnf makecache");
+    if cmd_exists("dnf").await && !std::path::Path::new("/run/ostree-booted").exists() {
+        cmds.push(PrivilegedCommand::new("dnf", ["makecache"]));
     }
     if cmd_exists("zypper").await {
-        cmds.push("zypper --non-interactive refresh");
+        cmds.push(PrivilegedCommand::new(
+            "zypper",
+            ["--non-interactive", "refresh"],
+        ));
     }
     if !cmds.is_empty() {
-        root.run_command(&cmds.join(" && "), None).await?;
+        root.run_privileged_commands(&cmds, None).await?;
     }
     if cmd_exists("flatpak").await {
-        let _ = Command::new("flatpak").args(["update", "--appstream"]).output().await;
+        let output = Command::new("flatpak")
+            .args(["update", "--appstream"])
+            .output()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
     }
     if cmd_exists("fwupdmgr").await {
-        let _ = Command::new("fwupdmgr").args(["refresh", "--force"]).output().await;
+        let output = Command::new("fwupdmgr")
+            .args(["refresh", "--force"])
+            .output()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
     }
     Ok("Tüm depo katalogları ve firmware listeleri tazelendi.".into())
 }
@@ -1774,22 +1999,34 @@ pub async fn sync_all_repositories(root: &RootSession) -> Result<String, String>
 pub async fn clean_system_caches(root: &RootSession) -> Result<String, String> {
     let mut cmds = Vec::new();
     if cmd_exists("apt-get").await {
-        cmds.push("apt-get autoremove -y && apt-get autoclean -y");
+        cmds.push(PrivilegedCommand::new("apt-get", ["autoremove", "-y"]));
+        cmds.push(PrivilegedCommand::new("apt-get", ["autoclean", "-y"]));
     }
     if cmd_exists("pacman").await {
-        cmds.push("pacman -Sc --noconfirm");
+        cmds.push(PrivilegedCommand::new("pacman", ["-Sc", "--noconfirm"]));
     }
-    if cmd_exists("dnf").await {
-        cmds.push("dnf autoremove -y && dnf clean all");
+    if cmd_exists("dnf").await && !std::path::Path::new("/run/ostree-booted").exists() {
+        cmds.push(PrivilegedCommand::new("dnf", ["autoremove", "-y"]));
+        cmds.push(PrivilegedCommand::new("dnf", ["clean", "all"]));
     }
     if cmd_exists("zypper").await {
-        cmds.push("zypper --non-interactive clean --all");
+        cmds.push(PrivilegedCommand::new(
+            "zypper",
+            ["--non-interactive", "clean", "--all"],
+        ));
     }
     if !cmds.is_empty() {
-        root.run_command(&cmds.join(" && "), None).await?;
+        root.run_privileged_commands(&cmds, None).await?;
     }
     if cmd_exists("flatpak").await {
-        let _ = Command::new("flatpak").args(["uninstall", "--unused", "-y"]).output().await;
+        let output = Command::new("flatpak")
+            .args(["uninstall", "--unused", "-y"])
+            .output()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
     }
     Ok("Gereksiz paketler, yetim bağımlılıklar ve eski önbellekler temizlendi.".into())
 }
@@ -1797,7 +2034,8 @@ pub async fn clean_system_caches(root: &RootSession) -> Result<String, String> {
 pub async fn hold_package(root: &RootSession, provider: &str, pkg_name: &str) -> Result<String, String> {
     match provider {
         "APT" => {
-            root.run_command(&format!("apt-mark hold {}", pkg_name), None).await?;
+            let command = PrivilegedCommand::new("apt-mark", ["hold", "--", pkg_name]);
+            root.run_privileged_commands(&[command], None).await?;
             Ok(format!("{} (APT) sürümü kilitlendi.", pkg_name))
         }
         "Flatpak" => {
@@ -1814,7 +2052,8 @@ pub async fn hold_package(root: &RootSession, provider: &str, pkg_name: &str) ->
 pub async fn unhold_package(root: &RootSession, provider: &str, pkg_name: &str) -> Result<String, String> {
     match provider {
         "APT" => {
-            root.run_command(&format!("apt-mark unhold {}", pkg_name), None).await?;
+            let command = PrivilegedCommand::new("apt-mark", ["unhold", "--", pkg_name]);
+            root.run_privileged_commands(&[command], None).await?;
             Ok(format!("{} (APT) kilidi kaldırıldı.", pkg_name))
         }
         "Flatpak" => {
@@ -1860,6 +2099,8 @@ pub async fn detect_providers() -> Vec<Box<dyn UpdateProvider>> {
         Box::new(AurProvider),
         Box::new(DnfProvider),
         Box::new(ZypperProvider),
+        Box::new(RpmOstreeProvider),
+        Box::new(NixOSProvider),
         Box::new(FlatpakProvider),
         Box::new(SnapProvider),
         Box::new(FwupdProvider),
@@ -1885,6 +2126,11 @@ impl UpdateProvider for AptProvider {
             .output()
             .await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
+        if !output.status.success() {
+            return Err(ProviderError::CommandFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut items = Vec::new();
         for line in stdout.lines() {
@@ -1912,13 +2158,23 @@ impl UpdateProvider for AptProvider {
         }
         Ok(items)
     }
-    fn privileged_update_cmd(&self, items: &[UpdateItem]) -> Option<String> {
-        let pkgs: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
-        if pkgs.is_empty() { return None; }
-        Some(format!(
-            "DEBIAN_FRONTEND=noninteractive TERM=dumb apt-get -o Dpkg::Use-Pty=0 install -y --only-upgrade {}",
-            pkgs.join(" ")
-        ))
+    fn privileged_update_commands(&self, items: &[UpdateItem]) -> Option<Vec<PrivilegedCommand>> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(vec![PrivilegedCommand {
+            program: "apt-get".into(),
+            args: ["-o", "Dpkg::Use-Pty=0", "install", "-y", "--only-upgrade"]
+                .into_iter()
+                .map(str::to_string)
+                .chain(items.iter().map(|item| item.name.clone()))
+                .collect(),
+            env: vec![
+                ("DEBIAN_FRONTEND".into(), "noninteractive".into()),
+                ("TERM".into(), "dumb".into()),
+            ],
+            allow_failure: false,
+        }])
     }
     async fn apply_updates(&self, _items: &[UpdateItem], _tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
         Ok(())
@@ -1942,6 +2198,11 @@ impl UpdateProvider for PacmanProvider {
         let running = get_running_processes().await;
         let output = Command::new("pacman").args(["-Qu"]).output().await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
+        if !output.status.success() {
+            return Err(ProviderError::CommandFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut items = Vec::new();
         for line in stdout.lines() {
@@ -1965,10 +2226,20 @@ impl UpdateProvider for PacmanProvider {
         }
         Ok(items)
     }
-    fn privileged_update_cmd(&self, items: &[UpdateItem]) -> Option<String> {
-        let pkgs: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
-        if pkgs.is_empty() { return None; }
-        Some(format!("pacman -S --noconfirm {}", pkgs.join(" ")))
+    fn privileged_update_commands(&self, items: &[UpdateItem]) -> Option<Vec<PrivilegedCommand>> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(vec![PrivilegedCommand {
+            program: "pacman".into(),
+            args: ["-S", "--noconfirm"]
+                .into_iter()
+                .map(str::to_string)
+                .chain(items.iter().map(|item| item.name.clone()))
+                .collect(),
+            env: Vec::new(),
+            allow_failure: false,
+        }])
     }
     async fn apply_updates(&self, _items: &[UpdateItem], _tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
         Ok(())
@@ -1984,6 +2255,11 @@ impl UpdateProvider for AurProvider {
         let helper = if cmd_exists("yay").await { "yay" } else { "paru" };
         let output = Command::new(helper).args(["-Qua"]).output().await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
+        if !output.status.success() {
+            return Err(ProviderError::CommandFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut items = Vec::new();
         for line in stdout.lines() {
@@ -2020,7 +2296,11 @@ impl UpdateProvider for AurProvider {
                 let _ = progress_tx.send(UpdateProgress::Log(line)).await;
             }
         }
-        let _ = child.wait().await;
+        let status = child.wait().await
+            .map_err(|error| ProviderError::CommandFailed(error.to_string()))?;
+        if !status.success() {
+            return Err(ProviderError::CommandFailed("AUR güncellemesi başarısız oldu.".into()));
+        }
         Ok(())
     }
 }
@@ -2029,11 +2309,18 @@ pub struct DnfProvider;
 #[async_trait]
 impl UpdateProvider for DnfProvider {
     fn name(&self) -> &'static str { "DNF" }
-    async fn is_available(&self) -> bool { cmd_exists("dnf").await }
+    async fn is_available(&self) -> bool {
+        !std::path::Path::new("/run/ostree-booted").exists() && cmd_exists("dnf").await
+    }
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, ProviderError> {
         let running = get_running_processes().await;
         let output = Command::new("dnf").args(["check-update", "-q"]).output().await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
+        if !output.status.success() && output.status.code() != Some(100) {
+            return Err(ProviderError::CommandFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut items = Vec::new();
         for line in stdout.lines() {
@@ -2057,10 +2344,20 @@ impl UpdateProvider for DnfProvider {
         }
         Ok(items)
     }
-    fn privileged_update_cmd(&self, items: &[UpdateItem]) -> Option<String> {
-        let pkgs: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
-        if pkgs.is_empty() { return None; }
-        Some(format!("dnf upgrade -y {}", pkgs.join(" ")))
+    fn privileged_update_commands(&self, items: &[UpdateItem]) -> Option<Vec<PrivilegedCommand>> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(vec![PrivilegedCommand {
+            program: "dnf".into(),
+            args: ["upgrade", "-y"]
+                .into_iter()
+                .map(str::to_string)
+                .chain(items.iter().map(|item| item.name.clone()))
+                .collect(),
+            env: Vec::new(),
+            allow_failure: false,
+        }])
     }
     async fn apply_updates(&self, _items: &[UpdateItem], _tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
         Ok(())
@@ -2075,6 +2372,11 @@ impl UpdateProvider for ZypperProvider {
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, ProviderError> {
         let output = Command::new("zypper").args(["--non-interactive", "list-updates"]).output().await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
+        if !output.status.success() {
+            return Err(ProviderError::CommandFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut items = Vec::new();
         for line in stdout.lines().skip(4) {
@@ -2097,10 +2399,20 @@ impl UpdateProvider for ZypperProvider {
         }
         Ok(items)
     }
-    fn privileged_update_cmd(&self, items: &[UpdateItem]) -> Option<String> {
-        let pkgs: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
-        if pkgs.is_empty() { return None; }
-        Some(format!("zypper --non-interactive update {}", pkgs.join(" ")))
+    fn privileged_update_commands(&self, items: &[UpdateItem]) -> Option<Vec<PrivilegedCommand>> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(vec![PrivilegedCommand {
+            program: "zypper".into(),
+            args: ["--non-interactive", "update"]
+                .into_iter()
+                .map(str::to_string)
+                .chain(items.iter().map(|item| item.name.clone()))
+                .collect(),
+            env: Vec::new(),
+            allow_failure: false,
+        }])
     }
     async fn apply_updates(&self, _items: &[UpdateItem], _tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
         Ok(())
@@ -2119,6 +2431,11 @@ impl UpdateProvider for FlatpakProvider {
             .output()
             .await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
+        if !output.status.success() {
+            return Err(ProviderError::CommandFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut items = Vec::new();
         for line in stdout.lines() {
@@ -2148,11 +2465,20 @@ impl UpdateProvider for FlatpakProvider {
                 .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
             if let Some(stdout) = child.stdout.take() {
                 let mut reader = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                while let Some(line) = reader.next_line().await
+                    .map_err(|error| ProviderError::CommandFailed(error.to_string()))?
+                {
                     let _ = progress_tx.send(UpdateProgress::Log(line)).await;
                 }
             }
-            let _ = child.wait().await;
+            let status = child.wait().await
+                .map_err(|error| ProviderError::CommandFailed(error.to_string()))?;
+            if !status.success() {
+                return Err(ProviderError::CommandFailed(format!(
+                    "Flatpak güncellemesi başarısız: {}",
+                    item.name
+                )));
+            }
         }
         Ok(())
     }
@@ -2172,6 +2498,11 @@ impl UpdateProvider for SnapProvider {
         let running = get_running_processes().await;
         let output = Command::new("snap").args(["refresh", "--list"]).output().await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
+        if !output.status.success() {
+            return Err(ProviderError::CommandFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut items = Vec::new();
         for line in stdout.lines().skip(1) {
@@ -2198,39 +2529,45 @@ impl UpdateProvider for SnapProvider {
     async fn apply_updates(&self, items: &[UpdateItem], progress_tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
         for item in items {
             let _ = progress_tx.send(UpdateProgress::Log(format!("[Snap] {} indiriliyor ve kuruluyor (bu islem paket boyutuna gore biraz surebilir)...", item.name))).await;
-            let mut child = Command::new("sh")
-                .args([
-                    "-c",
-                    "sudo -n snap refresh \"$1\" 2>&1 || pkexec snap refresh \"$1\" 2>&1",
-                    "sh",
-                    &item.name,
-                ])
+            let sudo_child = Command::new("sudo")
+                .args(["-n", "snap", "refresh", &item.name])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
-            if let Some(stdout) = child.stdout.take() {
-                let mut reader = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if !line.trim().is_empty() {
-                        let _ = progress_tx.send(UpdateProgress::Log(line)).await;
-                    }
+                .spawn();
+            let sudo_status = match sudo_child {
+                Ok(child) => Some(
+                    stream_child_progress(child, progress_tx.clone())
+                        .await
+                        .map_err(ProviderError::CommandFailed)?,
+                ),
+                Err(_) => None,
+            };
+            let status = match sudo_status {
+                Some(status) if status.success() => status,
+                _ => {
+                    let child = Command::new("pkexec")
+                        .args(["snap", "refresh", &item.name])
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .map_err(|error| ProviderError::CommandFailed(error.to_string()))?;
+                    stream_child_progress(child, progress_tx.clone())
+                        .await
+                        .map_err(ProviderError::CommandFailed)?
                 }
+            };
+            if !status.success() {
+                return Err(ProviderError::CommandFailed(format!(
+                    "Snap güncellemesi başarısız: {}",
+                    item.name
+                )));
             }
-            if let Some(stderr) = child.stderr.take() {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if !line.trim().is_empty() {
-                        let _ = progress_tx.send(UpdateProgress::Log(format!("[Snap] {}", line))).await;
-                    }
-                }
-            }
-            let status = child.wait().await.map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
-            if status.success() {
-                let _ = progress_tx.send(UpdateProgress::Log(format!("[Snap] {} tamamlandi.", item.name))).await;
-            } else {
-                let _ = progress_tx.send(UpdateProgress::Log(format!("[Snap] {} guncellenemedi (uygulama acik olabilir).", item.name))).await;
-            }
+            let _ = progress_tx
+                .send(UpdateProgress::Log(format!(
+                    "[Snap] {} tamamlandi.",
+                    item.name
+                )))
+                .await;
         }
         Ok(())
     }
@@ -2245,6 +2582,11 @@ impl UpdateProvider for FwupdProvider {
         let output = Command::new("fwupdmgr").args(["get-updates", "--json"]).output().await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
         if output.status.code() == Some(2) { return Ok(Vec::new()); }
+        if !output.status.success() {
+            return Err(ProviderError::CommandFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut items = Vec::new();
         if stdout.contains("\"Releases\"") {
@@ -2264,15 +2606,16 @@ impl UpdateProvider for FwupdProvider {
         Ok(items)
     }
     async fn apply_updates(&self, _items: &[UpdateItem], progress_tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
-        let mut child = Command::new("fwupdmgr").args(["update", "-y"]).stdout(Stdio::piped()).spawn()
+        let child = Command::new("fwupdmgr").args(["update", "-y"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
-        if let Some(stdout) = child.stdout.take() {
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                let _ = progress_tx.send(UpdateProgress::Log(line)).await;
-            }
+        let status = stream_child_progress(child, progress_tx)
+            .await
+            .map_err(ProviderError::CommandFailed)?;
+        if !status.success() {
+            return Err(ProviderError::CommandFailed(
+                "fwupd firmware update failed.".into(),
+            ));
         }
-        let _ = child.wait().await;
         Ok(())
     }
 }
@@ -2283,7 +2626,14 @@ pub async fn manage_package_manager(
     install: bool,
     log_tx: mpsc::Sender<String>,
 ) -> Result<String, String> {
-    let protected = ["APT / dpkg", "Pacman", "DNF / RPM", "Zypper"];
+    let protected = [
+        "APT / dpkg",
+        "Pacman",
+        "DNF / RPM",
+        "Zypper",
+        "rpm-ostree",
+        "NixOS",
+    ];
     if protected.contains(&manager_name) {
         return Err(format!(
             "{} sistemin çekirdek paket yöneticisidir; güvenlik nedeniyle kaldırılamaz veya değiştirilemez.",
@@ -2291,7 +2641,11 @@ pub async fn manage_package_manager(
         ));
     }
 
-    let native = if cmd_exists("apt-get").await {
+    let native = if std::path::Path::new("/run/ostree-booted").exists() {
+        "rpm-ostree"
+    } else if is_nixos_host() {
+        "nix"
+    } else if cmd_exists("apt-get").await {
         "apt"
     } else if cmd_exists("dnf").await {
         "dnf"
@@ -2343,58 +2697,129 @@ pub async fn manage_package_manager(
         }
     }
 
-    let cmd = match (manager_name, native, install) {
-        ("Flatpak", "apt", true) => {
-            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y flatpak && flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo"
+    let flatpak_remote = "https://dl.flathub.org/repo/flathub.flatpakrepo";
+    let commands = match (manager_name, native, install) {
+        ("Flatpak", "apt", true) => vec![
+            PrivilegedCommand::new("apt-get", ["update"]),
+            PrivilegedCommand::new("apt-get", ["install", "-y", "--", "flatpak"])
+                .with_env("DEBIAN_FRONTEND", "noninteractive"),
+            PrivilegedCommand::new(
+                "flatpak",
+                ["remote-add", "--if-not-exists", "flathub", flatpak_remote],
+            ),
+        ],
+        ("Flatpak", "apt", false) => vec![PrivilegedCommand::new(
+            "apt-get",
+            ["remove", "-y", "--", "flatpak"],
+        )
+        .with_env("DEBIAN_FRONTEND", "noninteractive")],
+        ("Flatpak", "dnf", true) => vec![
+            PrivilegedCommand::new("dnf", ["install", "-y", "--", "flatpak"]),
+            PrivilegedCommand::new(
+                "flatpak",
+                ["remote-add", "--if-not-exists", "flathub", flatpak_remote],
+            ),
+        ],
+        ("Flatpak", "dnf", false) => {
+            vec![PrivilegedCommand::new("dnf", ["remove", "-y", "--", "flatpak"])]
         }
-        ("Flatpak", "apt", false) => {
-            "DEBIAN_FRONTEND=noninteractive apt-get remove -y flatpak"
+        ("Flatpak", "pacman", true) => vec![
+            PrivilegedCommand::new("pacman", ["-S", "--noconfirm", "--", "flatpak"]),
+            PrivilegedCommand::new(
+                "flatpak",
+                ["remote-add", "--if-not-exists", "flathub", flatpak_remote],
+            ),
+        ],
+        ("Flatpak", "pacman", false) => {
+            vec![PrivilegedCommand::new("pacman", ["-Rns", "--noconfirm", "--", "flatpak"])]
         }
-        ("Flatpak", "dnf", true) => {
-            "dnf install -y flatpak && flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo"
+        ("Flatpak", "zypper", true) => vec![
+            PrivilegedCommand::new(
+                "zypper",
+                ["--non-interactive", "install", "--", "flatpak"],
+            ),
+            PrivilegedCommand::new(
+                "flatpak",
+                ["remote-add", "--if-not-exists", "flathub", flatpak_remote],
+            ),
+        ],
+        ("Flatpak", "zypper", false) => vec![PrivilegedCommand::new(
+            "zypper",
+            ["--non-interactive", "remove", "--", "flatpak"],
+        )],
+        ("Snap", "apt", true) => vec![
+            PrivilegedCommand::new("apt-get", ["update"]),
+            PrivilegedCommand::new("apt-get", ["install", "-y", "--", "snapd"])
+                .with_env("DEBIAN_FRONTEND", "noninteractive"),
+            PrivilegedCommand::new("systemctl", ["enable", "--now", "snapd.socket"]),
+        ],
+        ("Snap", "apt", false) => vec![
+            PrivilegedCommand::new(
+                "systemctl",
+                ["disable", "--now", "snapd.socket", "snapd.service"],
+            )
+            .allow_failure(),
+            PrivilegedCommand::new("apt-get", ["purge", "-y", "--", "snapd"])
+                .with_env("DEBIAN_FRONTEND", "noninteractive"),
+        ],
+        ("Snap", "dnf", true) => vec![
+            PrivilegedCommand::new("dnf", ["install", "-y", "--", "snapd"]),
+            PrivilegedCommand::new("systemctl", ["enable", "--now", "snapd.socket"]),
+            PrivilegedCommand::new(
+                "ln",
+                ["-sf", "/var/lib/snapd/snap", "/snap"],
+            ),
+        ],
+        ("Snap", "dnf", false) => vec![
+            PrivilegedCommand::new("systemctl", ["disable", "--now", "snapd.socket"])
+                .allow_failure(),
+            PrivilegedCommand::new("dnf", ["remove", "-y", "--", "snapd"]),
+        ],
+        ("Snap", "zypper", true) => vec![
+            PrivilegedCommand::new(
+                "zypper",
+                ["--non-interactive", "install", "--", "snapd"],
+            ),
+            PrivilegedCommand::new("systemctl", ["enable", "--now", "snapd.socket"]),
+        ],
+        ("Snap", "zypper", false) => vec![
+            PrivilegedCommand::new("systemctl", ["disable", "--now", "snapd.socket"])
+                .allow_failure(),
+            PrivilegedCommand::new(
+                "zypper",
+                ["--non-interactive", "remove", "--", "snapd"],
+            ),
+        ],
+        ("fwupd", "apt", true) => vec![
+            PrivilegedCommand::new("apt-get", ["update"]),
+            PrivilegedCommand::new("apt-get", ["install", "-y", "--", "fwupd"])
+                .with_env("DEBIAN_FRONTEND", "noninteractive"),
+        ],
+        ("fwupd", "apt", false) => vec![PrivilegedCommand::new(
+            "apt-get",
+            ["remove", "-y", "--", "fwupd"],
+        )
+        .with_env("DEBIAN_FRONTEND", "noninteractive")],
+        ("fwupd", "dnf", true) => {
+            vec![PrivilegedCommand::new("dnf", ["install", "-y", "--", "fwupd"])]
         }
-        ("Flatpak", "dnf", false) => "dnf remove -y flatpak",
-        ("Flatpak", "pacman", true) => {
-            "pacman -S --noconfirm flatpak && flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo"
+        ("fwupd", "dnf", false) => {
+            vec![PrivilegedCommand::new("dnf", ["remove", "-y", "--", "fwupd"])]
         }
-        ("Flatpak", "pacman", false) => "pacman -Rns --noconfirm flatpak",
-        ("Flatpak", "zypper", true) => {
-            "zypper --non-interactive install flatpak && flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo"
+        ("fwupd", "pacman", true) => {
+            vec![PrivilegedCommand::new("pacman", ["-S", "--noconfirm", "--", "fwupd"])]
         }
-        ("Flatpak", "zypper", false) => "zypper --non-interactive remove flatpak",
-
-        ("Snap", "apt", true) => {
-            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y snapd && systemctl enable --now snapd.socket"
+        ("fwupd", "pacman", false) => {
+            vec![PrivilegedCommand::new("pacman", ["-Rns", "--noconfirm", "--", "fwupd"])]
         }
-        ("Snap", "apt", false) => {
-            "systemctl disable --now snapd.socket snapd.service || true; DEBIAN_FRONTEND=noninteractive apt-get purge -y snapd"
-        }
-        ("Snap", "dnf", true) => {
-            "dnf install -y snapd && systemctl enable --now snapd.socket && ln -sf /var/lib/snapd/snap /snap"
-        }
-        ("Snap", "dnf", false) => {
-            "systemctl disable --now snapd.socket || true; dnf remove -y snapd"
-        }
-        ("Snap", "zypper", true) => {
-            "zypper --non-interactive install snapd && systemctl enable --now snapd.socket"
-        }
-        ("Snap", "zypper", false) => {
-            "systemctl disable --now snapd.socket || true; zypper --non-interactive remove snapd"
-        }
-
-        ("fwupd", "apt", true) => {
-            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y fwupd"
-        }
-        ("fwupd", "apt", false) => {
-            "DEBIAN_FRONTEND=noninteractive apt-get remove -y fwupd"
-        }
-        ("fwupd", "dnf", true) => "dnf install -y fwupd",
-        ("fwupd", "dnf", false) => "dnf remove -y fwupd",
-        ("fwupd", "pacman", true) => "pacman -S --noconfirm fwupd",
-        ("fwupd", "pacman", false) => "pacman -Rns --noconfirm fwupd",
-        ("fwupd", "zypper", true) => "zypper --non-interactive install fwupd",
-        ("fwupd", "zypper", false) => "zypper --non-interactive remove fwupd",
-
+        ("fwupd", "zypper", true) => vec![PrivilegedCommand::new(
+            "zypper",
+            ["--non-interactive", "install", "--", "fwupd"],
+        )],
+        ("fwupd", "zypper", false) => vec![PrivilegedCommand::new(
+            "zypper",
+            ["--non-interactive", "remove", "--", "fwupd"],
+        )],
         _ => {
             return Err(format!(
                 "{} için bu dağıtımda ({}) otomatik {} komutu desteklenmiyor.",
@@ -2405,10 +2830,68 @@ pub async fn manage_package_manager(
         }
     };
 
-    root.run_command(cmd, Some(log_tx)).await?;
+    root.run_privileged_commands(&commands, Some(log_tx)).await?;
     Ok(format!(
         "{} başarıyla {}.",
         manager_name,
         if install { "kuruldu" } else { "kaldırıldı" }
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update_item(name: &str) -> UpdateItem {
+        UpdateItem {
+            id: name.into(),
+            name: name.into(),
+            provider_name: String::new(),
+            current_version: String::new(),
+            new_version: String::new(),
+            download_size_bytes: 0,
+            risk: RiskLevel::Normal,
+            is_currently_running: false,
+            is_phased: false,
+            selected: true,
+        }
+    }
+
+    #[test]
+    fn privileged_update_commands_keep_package_names_as_individual_arguments() {
+        let package_names = vec!["pkg-one".to_string(), "pkg;not-a-shell-command".to_string()];
+        let items: Vec<_> = package_names.iter().map(|name| update_item(name)).collect();
+        let providers: [&dyn UpdateProvider; 4] = [
+            &AptProvider,
+            &PacmanProvider,
+            &DnfProvider,
+            &ZypperProvider,
+        ];
+
+        for provider in providers {
+            let commands = provider
+                .privileged_update_commands(&items)
+                .expect("provider should expose its privileged update command");
+            let command = &commands[0];
+            assert!(!command.program.is_empty());
+            assert!(
+                command.args.ends_with(&package_names),
+                "{} did not preserve package arguments",
+                provider.name()
+            );
+        }
+    }
+
+    #[test]
+    fn privileged_update_commands_are_absent_for_empty_selections() {
+        let providers: [&dyn UpdateProvider; 4] = [
+            &AptProvider,
+            &PacmanProvider,
+            &DnfProvider,
+            &ZypperProvider,
+        ];
+        for provider in providers {
+            assert!(provider.privileged_update_commands(&[]).is_none());
+        }
+    }
 }
