@@ -27,12 +27,12 @@
 
 The updater detects APT (Debian/Ubuntu), Pacman/AUR (Arch), DNF (Fedora/RHEL-family), Zypper (openSUSE), `rpm-ostree` (Fedora Silverblue/Bazzite), and NixOS channel or flake configurations. On rpm-ostree systems, CherryPit avoids using DNF for system updates. NixOS channel mode offers a channel refresh/rebuild candidate when channels are configured; it does not determine whether the resulting system closure differs before applying it.
 
-Automated CI runs unit tests on Ubuntu 24.04 and cross-compiles the six release targets listed below. Silverblue, Bazzite, and NixOS have not been validated in live VMs in this project environment; support for those systems should be treated as unverified until tested on the target installation. This list is not a guarantee of compatibility with every Linux distribution.
+Automated CI runs unit tests on Ubuntu 24.04 and cross-compiles the five release targets listed below. Silverblue, Bazzite, and NixOS have not been validated in live VMs in this project environment; support for those systems should be treated as unverified until tested on the target installation. This list is not a guarantee of compatibility with every Linux distribution.
 
 ## Release Highlights — v2.3.0
 
 ### What's New
-- **Multi-architecture Linux builds:** Release assets target x86_64, ARM64, ARMv7, RISC-V 64-bit, PowerPC 64-bit little-endian, and IBM Z. The x86_64 AppImage remains available; other targets are distributed as architecture-specific tarballs.
+- **Multi-architecture Linux builds:** Release assets target x86_64, ARM64, ARMv7, PowerPC 64-bit little-endian, and IBM Z. The x86_64 AppImage remains available; other targets are distributed as architecture-specific tarballs.
 - **Safer privileged operations:** System commands are passed as executable arguments rather than shell strings, and failures are surfaced.
 - **Expanded system update providers:** Added rpm-ostree support for Silverblue/Bazzite and NixOS channel/flake update flows.
 
@@ -67,9 +67,10 @@ The GitHub Releases page provides an x86_64 AppImage and architecture-specific t
 | x86_64 | `CherryPit-x86_64.AppImage` or `CherryPit-x86_64-unknown-linux-gnu.tar.gz` |
 | ARM64 | `CherryPit-aarch64-unknown-linux-gnu.tar.gz` |
 | ARMv7 (32-bit ARM hard-float) | `CherryPit-armv7-unknown-linux-gnueabihf.tar.gz` |
-| RISC-V 64-bit | `CherryPit-riscv64gc-unknown-linux-gnu.tar.gz` |
 | PowerPC 64-bit little-endian | `CherryPit-powerpc64le-unknown-linux-gnu.tar.gz` |
 | IBM Z | `CherryPit-s390x-unknown-linux-gnu.tar.gz` |
+
+RISC-V 64-bit is not included in this release because its GUI build dependencies could not be resolved in CI.
 
 For an x86_64 AppImage:
 

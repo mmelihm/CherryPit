@@ -39,42 +39,6 @@ jobs:
           path: dist/CherryPit-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
-  riscv64-tarball:
-    name: Package riscv64gc-unknown-linux-gnu
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: riscv64gc-unknown-linux-gnu
-      - name: Install RISC-V cross compiler and GUI libraries
-        run: |
-          sudo dpkg --add-architecture riscv64
-          sudo sed -i '/^Architectures:/d; /^Types: deb$/a Architectures: amd64' \
-            /etc/apt/sources.list.d/ubuntu.sources
-          echo "deb [arch=riscv64] http://ports.ubuntu.com/ubuntu-ports noble main universe" \
-            | sudo tee /etc/apt/sources.list.d/riscv64.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gcc-riscv64-linux-gnu \
-            libc6-dev-riscv64-cross \
-            libwayland-dev:riscv64 \
-            libxkbcommon-dev:riscv64
-      - name: Build RISC-V binary
-        env:
-          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
-          PKG_CONFIG_ALLOW_CROSS: "1"
-          PKG_CONFIG_LIBDIR: /usr/lib/riscv64-linux-gnu/pkgconfig
-        run: cargo build --release --locked --target riscv64gc-unknown-linux-gnu -p updater-gui
-      - name: Package target binary
-        run: scripts/package-linux-tarball.sh riscv64gc-unknown-linux-gnu
-      - uses: actions/upload-artifact@v4
-        with:
-          name: CherryPit-riscv64gc-unknown-linux-gnu
-          path: dist/CherryPit-riscv64gc-unknown-linux-gnu.tar.gz
-          if-no-files-found: error
-
   x86_64-appimage:
     name: Package x86_64 AppImage
     runs-on: ubuntu-24.04
@@ -91,7 +55,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [linux-tarballs, riscv64-tarball, x86_64-appimage]
+    needs: [linux-tarballs, x86_64-appimage]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
