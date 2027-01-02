@@ -1,6 +1,6 @@
 [package]
 name = "updater-providers"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 
 [dependencies]
@@ -11,3 +11,5 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
+semver = { workspace = true }
+sha2 = { workspace = true }

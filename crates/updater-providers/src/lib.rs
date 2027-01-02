@@ -5,15 +5,21 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex, Semaphore};
 use updater_core::{
     AppDetailMetadata, AppSearchResult, AppSourceOption, PrivilegedCommand, ProviderError,
     RiskLevel, UpdateItem, UpdateProgress, UpdateProvider,
 };
+pub mod github_updates;
 mod providers;
 
+pub use github_updates::{
+    add_github_app, check_cherrypit_update, check_github_apps, github_apps, pick_github_app_file,
+    remove_github_app, update_cherrypit, update_github_app, GithubApp, GithubAppUpdate,
+    GithubAppsCheck,
+};
 pub use providers::{is_nixos_host, NixOSProvider, RpmOstreeProvider};
 
 async fn read_command_stream<R>(
@@ -25,7 +31,11 @@ where
 {
     let mut collected = String::new();
     let mut reader = BufReader::new(stream).lines();
-    while let Some(line) = reader.next_line().await.map_err(|error| error.to_string())? {
+    while let Some(line) = reader
+        .next_line()
+        .await
+        .map_err(|error| error.to_string())?
+    {
         collected.push_str(&line);
         collected.push('\n');
         if let Some(tx) = &log_tx {
@@ -169,8 +179,14 @@ fn find_local_icon(icon_name: &str) -> Option<String> {
     let search_dirs = [
         "/var/lib/flatpak/exports/share/icons/hicolor/128x128/apps".to_string(),
         "/var/lib/flatpak/exports/share/icons/hicolor/scalable/apps".to_string(),
-        format!("{}/.local/share/flatpak/exports/share/icons/hicolor/128x128/apps", home),
-        format!("{}/.local/share/flatpak/exports/share/icons/hicolor/scalable/apps", home),
+        format!(
+            "{}/.local/share/flatpak/exports/share/icons/hicolor/128x128/apps",
+            home
+        ),
+        format!(
+            "{}/.local/share/flatpak/exports/share/icons/hicolor/scalable/apps",
+            home
+        ),
         "/usr/share/icons/hicolor/128x128/apps".to_string(),
         "/usr/share/icons/hicolor/64x64/apps".to_string(),
         "/usr/share/icons/hicolor/48x48/apps".to_string(),
@@ -190,10 +206,21 @@ fn find_local_icon(icon_name: &str) -> Option<String> {
     None
 }
 
-async fn download_binary_to_cache(client: &Client, dir: &Path, id: &str, url: &str) -> Option<String> {
+async fn download_binary_to_cache(
+    client: &Client,
+    dir: &Path,
+    id: &str,
+    url: &str,
+) -> Option<String> {
     let safe_id: String = id
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let ext = if url.ends_with(".svg") {
         "svg"
@@ -249,7 +276,11 @@ pub async fn fetch_app_detail_metadata(app: &AppSearchResult) -> AppDetailMetada
                         license = lic.to_string();
                     }
                 }
-                if let Ok(out) = Command::new("flatpak").args(["remote-info", "flathub", &app.pkg_name]).output().await {
+                if let Ok(out) = Command::new("flatpak")
+                    .args(["remote-info", "flathub", &app.pkg_name])
+                    .output()
+                    .await
+                {
                     for line in String::from_utf8_lossy(&out.stdout).lines() {
                         let t = line.trim();
                         if t.starts_with("Download:") || t.starts_with("İndirme:") {
@@ -296,14 +327,21 @@ pub async fn fetch_app_detail_metadata(app: &AppSearchResult) -> AppDetailMetada
             }
         }
     } else if app.provider_name == "APT" {
-        if let Ok(out) = Command::new("apt-cache").args(["show", &app.pkg_name]).output().await {
+        if let Ok(out) = Command::new("apt-cache")
+            .args(["show", &app.pkg_name])
+            .output()
+            .await
+        {
             let text = String::from_utf8_lossy(&out.stdout);
             let mut desc_lines = Vec::new();
             let mut in_desc = false;
             for line in text.lines() {
                 if let Some(hp) = line.strip_prefix("Homepage: ") {
                     homepage = hp.trim().to_string();
-                } else if let Some(d) = line.strip_prefix("Description-en: ").or_else(|| line.strip_prefix("Description: ")) {
+                } else if let Some(d) = line
+                    .strip_prefix("Description-en: ")
+                    .or_else(|| line.strip_prefix("Description: "))
+                {
                     in_desc = true;
                     desc_lines.push(d.trim().to_string());
                 } else if in_desc && line.starts_with(' ') {
@@ -386,7 +424,10 @@ pub async fn pick_local_package_file() -> Option<String> {
     None
 }
 
-async fn stream_child_output(mut child: tokio::process::Child, log_tx: mpsc::Sender<String>) -> Result<std::process::ExitStatus, String> {
+async fn stream_child_output(
+    mut child: tokio::process::Child,
+    log_tx: mpsc::Sender<String>,
+) -> Result<std::process::ExitStatus, String> {
     let stdout = child
         .stdout
         .take()
@@ -410,47 +451,6 @@ async fn stream_child_output(mut child: tokio::process::Child, log_tx: mpsc::Sen
     child.wait().await.map_err(|e| e.to_string())
 }
 
-async fn stream_child_progress(
-    mut child: tokio::process::Child,
-    progress_tx: mpsc::Sender<UpdateProgress>,
-) -> Result<std::process::ExitStatus, String> {
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Komut stdout akışı başlatılamadı.".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "Komut stderr akışı başlatılamadı.".to_string())?;
-    let (stdout_result, stderr_result) = tokio::join!(
-        forward_progress(stdout, progress_tx.clone()),
-        forward_progress(stderr, progress_tx)
-    );
-    if let Err(error) = stdout_result {
-        let _ = child.kill().await;
-        return Err(error);
-    }
-    if let Err(error) = stderr_result {
-        let _ = child.kill().await;
-        return Err(error);
-    }
-    child.wait().await.map_err(|error| error.to_string())
-}
-
-async fn forward_progress<R>(
-    stream: R,
-    progress_tx: mpsc::Sender<UpdateProgress>,
-) -> Result<(), String>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut reader = BufReader::new(stream).lines();
-    while let Some(line) = reader.next_line().await.map_err(|error| error.to_string())? {
-        let _ = progress_tx.send(UpdateProgress::Log(line)).await;
-    }
-    Ok(())
-}
-
 pub async fn install_local_package_file(
     root: &RootSession,
     file_path: &str,
@@ -460,24 +460,18 @@ pub async fn install_local_package_file(
     if lower.ends_with(".deb") {
         let command = PrivilegedCommand::new(
             "apt-get",
-            [
-                "-o",
-                "Dpkg::Use-Pty=0",
-                "install",
-                "-y",
-                "--",
-                file_path,
-            ],
+            ["-o", "Dpkg::Use-Pty=0", "install", "-y", "--", file_path],
         )
         .with_env("DEBIAN_FRONTEND", "noninteractive")
         .with_env("TERM", "dumb");
-        root.run_privileged_commands(&[command], Some(log_tx)).await?;
+        root.run_privileged_commands(&[command], Some(log_tx))
+            .await?;
         Ok("Yerel .deb paketi bağımlılıklarıyla birlikte kuruldu.".into())
     } else if lower.ends_with(".rpm") {
         if cmd_exists("dnf").await {
-            let command =
-                PrivilegedCommand::new("dnf", ["install", "-y", "--", file_path]);
-            root.run_privileged_commands(&[command], Some(log_tx)).await?;
+            let command = PrivilegedCommand::new("dnf", ["install", "-y", "--", file_path]);
+            root.run_privileged_commands(&[command], Some(log_tx))
+                .await?;
         } else {
             let command = PrivilegedCommand::new(
                 "zypper",
@@ -489,12 +483,14 @@ pub async fn install_local_package_file(
                     file_path,
                 ],
             );
-            root.run_privileged_commands(&[command], Some(log_tx)).await?;
+            root.run_privileged_commands(&[command], Some(log_tx))
+                .await?;
         }
         Ok("Yerel .rpm paketi kuruldu.".into())
     } else if lower.ends_with(".pkg.tar.zst") || lower.ends_with(".pkg.tar.xz") {
         let command = PrivilegedCommand::new("pacman", ["-U", "--noconfirm", "--", file_path]);
-        root.run_privileged_commands(&[command], Some(log_tx)).await?;
+        root.run_privileged_commands(&[command], Some(log_tx))
+            .await?;
         Ok("Yerel Arch paketi kuruldu.".into())
     } else if lower.ends_with(".flatpakref") || lower.ends_with(".flatpak") {
         let mut child = Command::new("flatpak")
@@ -534,7 +530,9 @@ pub struct RootSession {
 
 impl std::fmt::Debug for RootSession {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("RootSession").finish_non_exhaustive()
+        formatter
+            .debug_struct("RootSession")
+            .finish_non_exhaustive()
     }
 }
 
@@ -598,7 +596,11 @@ impl RootSession {
         let prompt = "CherryPit sistem yönetimi için yönetici şifrenizi girin:";
         let pwd = if cmd_exists("zenity").await {
             let out = Command::new("zenity")
-                .args(["--password", "--title=CherryPit Yönetici Yetkisi", &format!("--text={}", prompt)])
+                .args([
+                    "--password",
+                    "--title=CherryPit Yönetici Yetkisi",
+                    &format!("--text={}", prompt),
+                ])
                 .output()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -608,7 +610,12 @@ impl RootSession {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         } else if cmd_exists("kdialog").await {
             let out = Command::new("kdialog")
-                .args(["--title", "CherryPit Yönetici Yetkisi", "--password", prompt])
+                .args([
+                    "--title",
+                    "CherryPit Yönetici Yetkisi",
+                    "--password",
+                    prompt,
+                ])
                 .output()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -660,13 +667,13 @@ impl RootSession {
             return Ok(String::new());
         }
 
-        self.authenticate().await?;
-        let auth = self
-            .auth
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| "Yönetici yetkisi doğrulanmadı.".to_string())?;
+        let auth = self.auth.lock().await.clone().ok_or_else(|| {
+            "Yönetici yetkisi önceden onaylanmadı. Önce CherryPit yetki isteğini onaylayın."
+                .to_string()
+        })?;
+        if matches!(&auth, PrivilegeAuth::Polkit) {
+            return run_polkit_commands(commands, log_tx).await;
+        }
         let mut collected = String::new();
 
         for command in commands {
@@ -682,11 +689,7 @@ impl RootSession {
                     runner.args(["-S", "-p", "", "env"]);
                     runner
                 }
-                PrivilegeAuth::Polkit => {
-                    let mut runner = Command::new("pkexec");
-                    runner.arg("env");
-                    runner
-                }
+                PrivilegeAuth::Polkit => unreachable!("polkit commands run as one batch"),
             };
             if !matches!(&auth, PrivilegeAuth::Root) {
                 for (key, value) in &command.env {
@@ -748,7 +751,9 @@ impl RootSession {
                 return Err(format!(
                     "Komut {} hata koduyla sonlandı ({}): {}",
                     command.program,
-                    status.code().map_or_else(|| "signal".into(), |code| code.to_string()),
+                    status
+                        .code()
+                        .map_or_else(|| "signal".into(), |code| code.to_string()),
                     collected.trim()
                 ));
             }
@@ -756,13 +761,119 @@ impl RootSession {
 
         Ok(collected)
     }
+}
 
+async fn run_polkit_commands(
+    commands: &[PrivilegedCommand],
+    log_tx: Option<mpsc::Sender<String>>,
+) -> Result<String, String> {
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let payload =
+        serde_json::to_vec(commands).map_err(|error| format!("Komutlar kodlanamadı: {error}"))?;
+    let mut child = Command::new("pkexec")
+        .arg(executable)
+        .arg("--cherrypit-privileged-helper")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Polkit yardımcı işlemi başlatılamadı: {error}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Polkit yardımcı işleminin girdisi açılamadı.".to_string())?;
+    if let Err(error) = stdin.write_all(&payload).await {
+        let _ = child.kill().await;
+        return Err(format!(
+            "Polkit yardımcı işlemine komutlar gönderilemedi: {error}"
+        ));
+    }
+    drop(stdin);
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Polkit yardımcı işleminin çıktısı açılamadı.".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Polkit yardımcı işleminin hata çıktısı açılamadı.".to_string())?;
+    let (stdout, stderr) = tokio::join!(
+        read_command_stream(stdout, log_tx.clone()),
+        read_command_stream(stderr, log_tx)
+    );
+    let stdout = stdout?;
+    let stderr = stderr?;
+    let status = child.wait().await.map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(format!(
+            "Polkit komut grubu başarısız oldu ({}): {}",
+            status
+                .code()
+                .map_or_else(|| "signal".into(), |code| code.to_string()),
+            [stdout.trim(), stderr.trim()]
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    Ok(format!("{stdout}{stderr}"))
+}
+
+pub async fn run_privileged_helper() -> Result<(), String> {
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !uid.status.success() || String::from_utf8_lossy(&uid.stdout).trim() != "0" {
+        return Err("Polkit yardımcı işlemi yönetici yetkisiyle çalıştırılmalı.".into());
+    }
+
+    let mut payload = Vec::new();
+    tokio::io::stdin()
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut payload)
+        .await
+        .map_err(|error| format!("Komut girdisi okunamadı: {error}"))?;
+    let commands: Vec<PrivilegedCommand> = serde_json::from_slice(&payload)
+        .map_err(|error| format!("Komut girdisi geçersiz: {error}"))?;
+    if commands.is_empty() || commands.len() > 1024 {
+        return Err("Polkit komut grubu boş veya izin verilen sınırı aşıyor.".into());
+    }
+
+    for command in commands {
+        let mut child = Command::new(&command.program)
+            .args(&command.args)
+            .envs(command.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|error| format!("{} başlatılamadı: {error}", command.program))?;
+        let status = child.wait().await.map_err(|error| error.to_string())?;
+        if !status.success() && !command.allow_failure {
+            return Err(format!(
+                "{} komutu başarısız oldu ({}).",
+                command.program,
+                status
+                    .code()
+                    .map_or_else(|| "signal".into(), |code| code.to_string())
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn get_installed_ids() -> HashSet<String> {
     let mut installed = HashSet::new();
 
-    if let Ok(out) = Command::new("flatpak").args(["list", "--app", "--columns=application"]).output().await {
+    if let Ok(out) = Command::new("flatpak")
+        .args(["list", "--app", "--columns=application"])
+        .output()
+        .await
+    {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let id = line.trim().to_lowercase();
             if !id.is_empty() {
@@ -774,7 +885,11 @@ async fn get_installed_ids() -> HashSet<String> {
         }
     }
 
-    if let Ok(out) = Command::new("dpkg-query").args(["-W", "-f=${Package}\n"]).output().await {
+    if let Ok(out) = Command::new("dpkg-query")
+        .args(["-W", "-f=${Package}\n"])
+        .output()
+        .await
+    {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let pkg = line.trim().to_lowercase();
             if !pkg.is_empty() {
@@ -792,7 +907,11 @@ async fn get_installed_ids() -> HashSet<String> {
         }
     }
 
-    if let Ok(out) = Command::new("rpm").args(["-qa", "--qf", "%{NAME}\n"]).output().await {
+    if let Ok(out) = Command::new("rpm")
+        .args(["-qa", "--qf", "%{NAME}\n"])
+        .output()
+        .await
+    {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let pkg = line.trim().to_lowercase();
             if !pkg.is_empty() {
@@ -816,7 +935,11 @@ async fn resolve_deb_owner(file_path: &str) -> Option<String> {
     if !cmd_exists("dpkg").await {
         return None;
     }
-    let out = Command::new("dpkg").args(["-S", file_path]).output().await.ok()?;
+    let out = Command::new("dpkg")
+        .args(["-S", file_path])
+        .output()
+        .await
+        .ok()?;
     if out.status.success() {
         let line = String::from_utf8_lossy(&out.stdout);
         return line.split(':').next().map(|s| s.trim().to_string());
@@ -838,13 +961,17 @@ pub async fn get_installed_applications() -> Vec<AppSearchResult> {
     ];
 
     for dir in &desktop_dirs {
-        let Ok(mut entries) = tokio::fs::read_dir(dir).await else { continue };
+        let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+            continue;
+        };
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("desktop") {
                 continue;
             }
-            let Ok(content) = tokio::fs::read_to_string(&path).await else { continue };
+            let Ok(content) = tokio::fs::read_to_string(&path).await else {
+                continue;
+            };
 
             let mut name = String::new();
             let mut comment = String::new();
@@ -890,11 +1017,19 @@ pub async fn get_installed_applications() -> Vec<AppSearchResult> {
                 continue;
             }
 
-            let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            let file_stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
             let (provider_name, pkg_name) = if dir.contains("flatpak") {
                 ("Flatpak".to_string(), file_stem)
             } else if dir.contains("snapd") {
-                let snap_pkg = file_stem.split('_').next().unwrap_or(&file_stem).to_string();
+                let snap_pkg = file_stem
+                    .split('_')
+                    .next()
+                    .unwrap_or(&file_stem)
+                    .to_string();
                 ("Snap".to_string(), snap_pkg)
             } else {
                 let sys_prov = if cmd_exists("pacman").await {
@@ -972,7 +1107,9 @@ async fn resolve_icons_concurrently(apps: &mut [AppSearchResult]) {
         if app.icon_path.is_some() {
             continue;
         }
-        let Some(url) = app.icon_url.clone() else { continue };
+        let Some(url) = app.icon_url.clone() else {
+            continue;
+        };
         let id = app.pkg_name.clone();
         let c = client.clone();
         let s = sem.clone();
@@ -1012,7 +1149,9 @@ pub async fn get_featured_apps(category: &str) -> Vec<AppSearchResult> {
         "Keşfet" => "https://flathub.org/api/v2/collection/trending?page=1&per_page=18",
         "Öne çıkan" => "https://flathub.org/api/v2/collection/popular?page=1&per_page=18",
         "Üretkenlik" => "https://flathub.org/api/v2/collection/category/Office?page=1&per_page=18",
-        "Geliştirme" => "https://flathub.org/api/v2/collection/category/Development?page=1&per_page=18",
+        "Geliştirme" => {
+            "https://flathub.org/api/v2/collection/category/Development?page=1&per_page=18"
+        }
         "Oyunlar" => "https://flathub.org/api/v2/collection/category/Game?page=1&per_page=18",
         _ => "https://flathub.org/api/v2/collection/popular?page=1&per_page=18",
     };
@@ -1024,9 +1163,21 @@ pub async fn get_featured_apps(category: &str) -> Vec<AppSearchResult> {
         if let Ok(json) = resp.json::<Value>().await {
             if let Some(hits) = json.get("hits").and_then(|v| v.as_array()) {
                 for hit in hits {
-                    let app_id = hit.get("app_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let name = hit.get("name").and_then(|v| v.as_str()).unwrap_or(&app_id).to_string();
-                    let summary = hit.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let app_id = hit
+                        .get("app_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let name = hit
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&app_id)
+                        .to_string();
+                    let summary = hit
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let description = hit
                         .get("description")
                         .and_then(|v| v.as_str())
@@ -1041,7 +1192,10 @@ pub async fn get_featured_apps(category: &str) -> Vec<AppSearchResult> {
                         .get("verification_verified")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let icon_url = hit.get("icon").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let icon_url = hit
+                        .get("icon")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
 
                     if app_id.is_empty() {
                         continue;
@@ -1050,7 +1204,8 @@ pub async fn get_featured_apps(category: &str) -> Vec<AppSearchResult> {
                     let short_id = app_id.split('.').last().unwrap_or(&app_id).to_lowercase();
                     let is_inst = installed_set.contains(&app_id.to_lowercase())
                         || installed_set.contains(&short_id);
-                    let local_icon = find_local_icon(&app_id).or_else(|| find_local_icon(&short_id));
+                    let local_icon =
+                        find_local_icon(&app_id).or_else(|| find_local_icon(&short_id));
 
                     apps.push(AppSearchResult {
                         provider_name: "Flatpak".into(),
@@ -1087,7 +1242,12 @@ pub async fn get_featured_apps(category: &str) -> Vec<AppSearchResult> {
     if let Ok(cached_str) = tokio::fs::read_to_string(&cache_file).await {
         if let Ok(mut cached_apps) = serde_json::from_str::<Vec<AppSearchResult>>(&cached_str) {
             for app in &mut cached_apps {
-                let short_id = app.pkg_name.split('.').last().unwrap_or(&app.pkg_name).to_lowercase();
+                let short_id = app
+                    .pkg_name
+                    .split('.')
+                    .last()
+                    .unwrap_or(&app.pkg_name)
+                    .to_lowercase();
                 app.installed = installed_set.contains(&app.pkg_name.to_lowercase())
                     || installed_set.contains(&short_id);
             }
@@ -1152,9 +1312,21 @@ pub async fn search_applications(query: String) -> Vec<AppSearchResult> {
     }
 
     for hit in flathub_hits.iter().take(15) {
-        let app_id = hit.get("app_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let name = hit.get("name").and_then(|v| v.as_str()).unwrap_or(&app_id).to_string();
-        let summary = hit.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let app_id = hit
+            .get("app_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let name = hit
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&app_id)
+            .to_string();
+        let summary = hit
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let developer = hit
             .get("developer_name")
             .and_then(|v| v.as_str())
@@ -1164,12 +1336,15 @@ pub async fn search_applications(query: String) -> Vec<AppSearchResult> {
             .get("verification_verified")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let icon_url = hit.get("icon").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let icon_url = hit
+            .get("icon")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
 
         if !app_id.is_empty() {
             let short_id = app_id.split('.').last().unwrap_or(&app_id).to_lowercase();
-            let is_inst = installed_set.contains(&app_id.to_lowercase())
-                || installed_set.contains(&short_id);
+            let is_inst =
+                installed_set.contains(&app_id.to_lowercase()) || installed_set.contains(&short_id);
             let local_icon = find_local_icon(&app_id).or_else(|| find_local_icon(&short_id));
 
             raw_results.push(AppSearchResult {
@@ -1195,7 +1370,11 @@ pub async fn search_applications(query: String) -> Vec<AppSearchResult> {
 
     if cmd_exists("snap").await {
         if let Ok(out) = Command::new("snap").args(["find", q]).output().await {
-            for line in String::from_utf8_lossy(&out.stdout).lines().skip(1).take(10) {
+            for line in String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .skip(1)
+                .take(10)
+            {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() >= 5 {
                     let pkg_clean = parts[0].to_string();
@@ -1228,7 +1407,11 @@ pub async fn search_applications(query: String) -> Vec<AppSearchResult> {
     }
 
     if cmd_exists("apt-cache").await {
-        if let Ok(out) = Command::new("apt-cache").args(["search", "--names-only", q]).output().await {
+        if let Ok(out) = Command::new("apt-cache")
+            .args(["search", "--names-only", q])
+            .output()
+            .await
+        {
             for line in String::from_utf8_lossy(&out.stdout).lines().take(20) {
                 if let Some((pkg, desc)) = line.split_once(" - ") {
                     let pkg_clean = pkg.trim().to_string();
@@ -1377,8 +1560,16 @@ pub async fn search_applications(query: String) -> Vec<AppSearchResult> {
     }
 
     if cmd_exists("zypper").await {
-        if let Ok(out) = Command::new("zypper").args(["--non-interactive", "search", q]).output().await {
-            for line in String::from_utf8_lossy(&out.stdout).lines().skip(4).take(15) {
+        if let Ok(out) = Command::new("zypper")
+            .args(["--non-interactive", "search", q])
+            .output()
+            .await
+        {
+            for line in String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .skip(4)
+                .take(15)
+            {
                 let cols: Vec<&str> = line.split('|').collect();
                 if cols.len() >= 4 {
                     let pkg_clean = cols[1].trim().to_string();
@@ -1441,7 +1632,13 @@ pub async fn search_applications(query: String) -> Vec<AppSearchResult> {
 
     merged.sort_by_key(|item| {
         let t = item.title.to_lowercase();
-        let exact = if t == q_lower { 0 } else if t.starts_with(&q_lower) { 1 } else { 2 };
+        let exact = if t == q_lower {
+            0
+        } else if t.starts_with(&q_lower) {
+            1
+        } else {
+            2
+        };
         let source_rank = match item.provider_name.as_str() {
             "Flatpak" => 0,
             "Snap" => 1,
@@ -1474,11 +1671,7 @@ pub async fn ensure_flathub_remote() {
 }
 
 pub async fn check_available_disk_bytes() -> Option<u64> {
-    let out = Command::new("df")
-        .args(["-B1", "/"])
-        .output()
-        .await
-        .ok()?;
+    let out = Command::new("df").args(["-B1", "/"]).output().await.ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().nth(1)?;
     let cols: Vec<&str> = line.split_whitespace().collect();
@@ -1711,7 +1904,8 @@ pub async fn install_application(
             if let Some(total) = total_opt {
                 let _ = log_tx.send(format!("__TOTAL_BYTES__:{}", total)).await;
                 if let Some(avail) = check_available_disk_bytes().await {
-                    let needed_with_margin = total.saturating_mul(2).saturating_add(256 * 1024 * 1024);
+                    let needed_with_margin =
+                        total.saturating_mul(2).saturating_add(256 * 1024 * 1024);
                     if avail < needed_with_margin {
                         let _ = log_tx
                             .send("[UYARI] Diskte boş alan az görünüyor; --user kurulumu deneniyor...".into())
@@ -1775,7 +1969,8 @@ pub async fn install_application(
                 ],
             )
             .with_env("DEBIAN_FRONTEND", "noninteractive");
-            root.run_privileged_commands(&[command], Some(log_tx)).await?;
+            root.run_privileged_commands(&[command], Some(log_tx))
+                .await?;
             Ok(format!("{} (APT) başarıyla kuruldu.", pkg_name))
         }
         "Pacman" => {
@@ -1783,14 +1978,19 @@ pub async fn install_application(
                 let _ = log_tx.send(format!("__TOTAL_BYTES__:{}", total)).await;
             }
             let command = PrivilegedCommand::new("pacman", ["-S", "--noconfirm", "--", pkg_name]);
-            root.run_privileged_commands(&[command], Some(log_tx)).await?;
+            root.run_privileged_commands(&[command], Some(log_tx))
+                .await?;
             Ok(format!("{} (Pacman) başarıyla kuruldu.", pkg_name))
         }
         "AUR" => {
             if let Some(total) = fetch_package_download_bytes("AUR", pkg_name).await {
                 let _ = log_tx.send(format!("__TOTAL_BYTES__:{}", total)).await;
             }
-            let helper = if cmd_exists("yay").await { "yay" } else { "paru" };
+            let helper = if cmd_exists("yay").await {
+                "yay"
+            } else {
+                "paru"
+            };
             let child = Command::new(helper)
                 .args(["-S", "--noconfirm", "--color=never", pkg_name])
                 .env("TERM", "dumb")
@@ -1809,7 +2009,8 @@ pub async fn install_application(
                 let _ = log_tx.send(format!("__TOTAL_BYTES__:{}", total)).await;
             }
             let command = PrivilegedCommand::new("dnf", ["install", "-y", "--", pkg_name]);
-            root.run_privileged_commands(&[command], Some(log_tx)).await?;
+            root.run_privileged_commands(&[command], Some(log_tx))
+                .await?;
             Ok(format!("{} (DNF) başarıyla kuruldu.", pkg_name))
         }
         "Zypper" => {
@@ -1818,7 +2019,8 @@ pub async fn install_application(
             }
             let command =
                 PrivilegedCommand::new("zypper", ["--non-interactive", "install", "--", pkg_name]);
-            root.run_privileged_commands(&[command], Some(log_tx)).await?;
+            root.run_privileged_commands(&[command], Some(log_tx))
+                .await?;
             Ok(format!("{} (Zypper) başarıyla kuruldu.", pkg_name))
         }
         "Snap" => {
@@ -1826,7 +2028,8 @@ pub async fn install_application(
                 let _ = log_tx.send(format!("__TOTAL_BYTES__:{}", total)).await;
             }
             let command = PrivilegedCommand::new("snap", ["install", pkg_name]);
-            root.run_privileged_commands(&[command], Some(log_tx)).await?;
+            root.run_privileged_commands(&[command], Some(log_tx))
+                .await?;
             Ok(format!("{} (Snap) başarıyla kuruldu.", pkg_name))
         }
         _ => Err("Desteklenmeyen kaynak.".into()),
@@ -1843,7 +2046,13 @@ pub async fn remove_application(
         "Flatpak" => {
             let _ = log_tx.send("Uygulama, kullanıcı verileri ve kullanılmayan runtime bileşenleri temizleniyor...".into()).await;
             let child = Command::new("flatpak")
-                .args(["uninstall", "-y", "--noninteractive", "--delete-data", pkg_name])
+                .args([
+                    "uninstall",
+                    "-y",
+                    "--noninteractive",
+                    "--delete-data",
+                    pkg_name,
+                ])
                 .env("TERM", "dumb")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1883,16 +2092,23 @@ pub async fn remove_application(
             )
             .with_env("DEBIAN_FRONTEND", "noninteractive")
             .with_env("TERM", "dumb");
-            root.run_privileged_commands(&[command], Some(log_tx)).await?;
-            Ok(format!("{} ve kullanılmayan bağımlılıkları (APT) tamamen silindi.", pkg_name))
+            root.run_privileged_commands(&[command], Some(log_tx))
+                .await?;
+            Ok(format!(
+                "{} ve kullanılmayan bağımlılıkları (APT) tamamen silindi.",
+                pkg_name
+            ))
         }
         "Pacman" | "AUR" => {
-            let _ = log_tx.send("Paket, yapılandırma dosyaları ve yetim bağımlılıklar (-Rns) siliniyor...".into()).await;
-            let command = PrivilegedCommand::new(
-                "pacman",
-                ["-Rns", "--noconfirm", "--", pkg_name],
-            );
-            root.run_privileged_commands(&[command], Some(log_tx)).await?;
+            let _ = log_tx
+                .send(
+                    "Paket, yapılandırma dosyaları ve yetim bağımlılıklar (-Rns) siliniyor..."
+                        .into(),
+                )
+                .await;
+            let command = PrivilegedCommand::new("pacman", ["-Rns", "--noconfirm", "--", pkg_name]);
+            root.run_privileged_commands(&[command], Some(log_tx))
+                .await?;
             Ok(format!("{} ve bağımlılıkları kaldırıldı.", pkg_name))
         }
         "DNF" => {
@@ -1900,21 +2116,39 @@ pub async fn remove_application(
                 PrivilegedCommand::new("dnf", ["remove", "-y", "--", pkg_name]),
                 PrivilegedCommand::new("dnf", ["autoremove", "-y"]),
             ];
-            root.run_privileged_commands(&commands, Some(log_tx)).await?;
-            Ok(format!("{} ve yetim bağımlılıkları (DNF) kaldırıldı.", pkg_name))
+            root.run_privileged_commands(&commands, Some(log_tx))
+                .await?;
+            Ok(format!(
+                "{} ve yetim bağımlılıkları (DNF) kaldırıldı.",
+                pkg_name
+            ))
         }
         "Zypper" => {
             let command = PrivilegedCommand::new(
                 "zypper",
-                ["--non-interactive", "remove", "--clean-deps", "--", pkg_name],
+                [
+                    "--non-interactive",
+                    "remove",
+                    "--clean-deps",
+                    "--",
+                    pkg_name,
+                ],
             );
-            root.run_privileged_commands(&[command], Some(log_tx)).await?;
-            Ok(format!("{} ve kullanılmayan bağımlılıkları (Zypper) kaldırıldı.", pkg_name))
+            root.run_privileged_commands(&[command], Some(log_tx))
+                .await?;
+            Ok(format!(
+                "{} ve kullanılmayan bağımlılıkları (Zypper) kaldırıldı.",
+                pkg_name
+            ))
         }
         "Snap" => {
             let command = PrivilegedCommand::new("snap", ["remove", "--purge", pkg_name]);
-            root.run_privileged_commands(&[command], Some(log_tx)).await?;
-            Ok(format!("{} (Snap) anlık görüntü artıkları olmadan silindi.", pkg_name))
+            root.run_privileged_commands(&[command], Some(log_tx))
+                .await?;
+            Ok(format!(
+                "{} (Snap) anlık görüntü artıkları olmadan silindi.",
+                pkg_name
+            ))
         }
         _ => Err("Desteklenmeyen kaynak.".into()),
     }
@@ -2031,7 +2265,11 @@ pub async fn clean_system_caches(root: &RootSession) -> Result<String, String> {
     Ok("Gereksiz paketler, yetim bağımlılıklar ve eski önbellekler temizlendi.".into())
 }
 
-pub async fn hold_package(root: &RootSession, provider: &str, pkg_name: &str) -> Result<String, String> {
+pub async fn hold_package(
+    root: &RootSession,
+    provider: &str,
+    pkg_name: &str,
+) -> Result<String, String> {
     match provider {
         "APT" => {
             let command = PrivilegedCommand::new("apt-mark", ["hold", "--", pkg_name]);
@@ -2039,7 +2277,11 @@ pub async fn hold_package(root: &RootSession, provider: &str, pkg_name: &str) ->
             Ok(format!("{} (APT) sürümü kilitlendi.", pkg_name))
         }
         "Flatpak" => {
-            let out = Command::new("flatpak").args(["mask", pkg_name]).output().await.map_err(|e| e.to_string())?;
+            let out = Command::new("flatpak")
+                .args(["mask", pkg_name])
+                .output()
+                .await
+                .map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).to_string());
             }
@@ -2049,7 +2291,11 @@ pub async fn hold_package(root: &RootSession, provider: &str, pkg_name: &str) ->
     }
 }
 
-pub async fn unhold_package(root: &RootSession, provider: &str, pkg_name: &str) -> Result<String, String> {
+pub async fn unhold_package(
+    root: &RootSession,
+    provider: &str,
+    pkg_name: &str,
+) -> Result<String, String> {
     match provider {
         "APT" => {
             let command = PrivilegedCommand::new("apt-mark", ["unhold", "--", pkg_name]);
@@ -2057,7 +2303,11 @@ pub async fn unhold_package(root: &RootSession, provider: &str, pkg_name: &str) 
             Ok(format!("{} (APT) kilidi kaldırıldı.", pkg_name))
         }
         "Flatpak" => {
-            let out = Command::new("flatpak").args(["mask", "--remove", pkg_name]).output().await.map_err(|e| e.to_string())?;
+            let out = Command::new("flatpak")
+                .args(["mask", "--remove", pkg_name])
+                .output()
+                .await
+                .map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).to_string());
             }
@@ -2117,8 +2367,12 @@ pub async fn detect_providers() -> Vec<Box<dyn UpdateProvider>> {
 pub struct AptProvider;
 #[async_trait]
 impl UpdateProvider for AptProvider {
-    fn name(&self) -> &'static str { "APT" }
-    async fn is_available(&self) -> bool { cmd_exists("apt-get").await }
+    fn name(&self) -> &'static str {
+        "APT"
+    }
+    async fn is_available(&self) -> bool {
+        cmd_exists("apt-get").await
+    }
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, ProviderError> {
         let running = get_running_processes().await;
         let output = Command::new("apt-get")
@@ -2176,27 +2430,47 @@ impl UpdateProvider for AptProvider {
             allow_failure: false,
         }])
     }
-    async fn apply_updates(&self, _items: &[UpdateItem], _tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
+    async fn apply_updates(
+        &self,
+        _items: &[UpdateItem],
+        _tx: mpsc::Sender<UpdateProgress>,
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
     async fn get_changelog(&self, item: &UpdateItem) -> Result<String, ProviderError> {
-        let out = Command::new("apt-get").args(["changelog", &item.name]).output().await
+        let out = Command::new("apt-get")
+            .args(["changelog", &item.name])
+            .output()
+            .await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
         if !out.status.success() {
-            return Err(ProviderError::CommandFailed("Değişiklik günlüğü alınamadı.".into()));
+            return Err(ProviderError::CommandFailed(
+                "Değişiklik günlüğü alınamadı.".into(),
+            ));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).lines().take(35).collect::<Vec<_>>().join("\n"))
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .take(35)
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 }
 
 pub struct PacmanProvider;
 #[async_trait]
 impl UpdateProvider for PacmanProvider {
-    fn name(&self) -> &'static str { "Pacman" }
-    async fn is_available(&self) -> bool { cmd_exists("pacman").await }
+    fn name(&self) -> &'static str {
+        "Pacman"
+    }
+    async fn is_available(&self) -> bool {
+        cmd_exists("pacman").await
+    }
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, ProviderError> {
         let running = get_running_processes().await;
-        let output = Command::new("pacman").args(["-Qu"]).output().await
+        let output = Command::new("pacman")
+            .args(["-Qu"])
+            .output()
+            .await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
         if !output.status.success() {
             return Err(ProviderError::CommandFailed(
@@ -2241,7 +2515,11 @@ impl UpdateProvider for PacmanProvider {
             allow_failure: false,
         }])
     }
-    async fn apply_updates(&self, _items: &[UpdateItem], _tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
+    async fn apply_updates(
+        &self,
+        _items: &[UpdateItem],
+        _tx: mpsc::Sender<UpdateProgress>,
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
 }
@@ -2249,11 +2527,22 @@ impl UpdateProvider for PacmanProvider {
 pub struct AurProvider;
 #[async_trait]
 impl UpdateProvider for AurProvider {
-    fn name(&self) -> &'static str { "AUR" }
-    async fn is_available(&self) -> bool { cmd_exists("yay").await || cmd_exists("paru").await }
+    fn name(&self) -> &'static str {
+        "AUR"
+    }
+    async fn is_available(&self) -> bool {
+        cmd_exists("yay").await || cmd_exists("paru").await
+    }
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, ProviderError> {
-        let helper = if cmd_exists("yay").await { "yay" } else { "paru" };
-        let output = Command::new(helper).args(["-Qua"]).output().await
+        let helper = if cmd_exists("yay").await {
+            "yay"
+        } else {
+            "paru"
+        };
+        let output = Command::new(helper)
+            .args(["-Qua"])
+            .output()
+            .await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
         if !output.status.success() {
             return Err(ProviderError::CommandFailed(
@@ -2282,13 +2571,28 @@ impl UpdateProvider for AurProvider {
         }
         Ok(items)
     }
-    async fn apply_updates(&self, items: &[UpdateItem], progress_tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
-        let helper = if cmd_exists("yay").await { "yay" } else { "paru" };
+    async fn apply_updates(
+        &self,
+        items: &[UpdateItem],
+        progress_tx: mpsc::Sender<UpdateProgress>,
+    ) -> Result<(), ProviderError> {
+        let helper = if cmd_exists("yay").await {
+            "yay"
+        } else {
+            "paru"
+        };
         let pkgs: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
-        if pkgs.is_empty() { return Ok(()); }
+        if pkgs.is_empty() {
+            return Ok(());
+        }
         let mut args = vec!["-S", "--noconfirm"];
-        for p in &pkgs { args.push(p); }
-        let mut child = Command::new(helper).args(&args).stdout(Stdio::piped()).spawn()
+        for p in &pkgs {
+            args.push(p);
+        }
+        let mut child = Command::new(helper)
+            .args(&args)
+            .stdout(Stdio::piped())
+            .spawn()
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
         if let Some(stdout) = child.stdout.take() {
             let mut reader = BufReader::new(stdout).lines();
@@ -2296,10 +2600,14 @@ impl UpdateProvider for AurProvider {
                 let _ = progress_tx.send(UpdateProgress::Log(line)).await;
             }
         }
-        let status = child.wait().await
+        let status = child
+            .wait()
+            .await
             .map_err(|error| ProviderError::CommandFailed(error.to_string()))?;
         if !status.success() {
-            return Err(ProviderError::CommandFailed("AUR güncellemesi başarısız oldu.".into()));
+            return Err(ProviderError::CommandFailed(
+                "AUR güncellemesi başarısız oldu.".into(),
+            ));
         }
         Ok(())
     }
@@ -2308,13 +2616,18 @@ impl UpdateProvider for AurProvider {
 pub struct DnfProvider;
 #[async_trait]
 impl UpdateProvider for DnfProvider {
-    fn name(&self) -> &'static str { "DNF" }
+    fn name(&self) -> &'static str {
+        "DNF"
+    }
     async fn is_available(&self) -> bool {
         !std::path::Path::new("/run/ostree-booted").exists() && cmd_exists("dnf").await
     }
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, ProviderError> {
         let running = get_running_processes().await;
-        let output = Command::new("dnf").args(["check-update", "-q"]).output().await
+        let output = Command::new("dnf")
+            .args(["check-update", "-q"])
+            .output()
+            .await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
         if !output.status.success() && output.status.code() != Some(100) {
             return Err(ProviderError::CommandFailed(
@@ -2359,7 +2672,11 @@ impl UpdateProvider for DnfProvider {
             allow_failure: false,
         }])
     }
-    async fn apply_updates(&self, _items: &[UpdateItem], _tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
+    async fn apply_updates(
+        &self,
+        _items: &[UpdateItem],
+        _tx: mpsc::Sender<UpdateProgress>,
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
 }
@@ -2367,10 +2684,17 @@ impl UpdateProvider for DnfProvider {
 pub struct ZypperProvider;
 #[async_trait]
 impl UpdateProvider for ZypperProvider {
-    fn name(&self) -> &'static str { "Zypper" }
-    async fn is_available(&self) -> bool { cmd_exists("zypper").await }
+    fn name(&self) -> &'static str {
+        "Zypper"
+    }
+    async fn is_available(&self) -> bool {
+        cmd_exists("zypper").await
+    }
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, ProviderError> {
-        let output = Command::new("zypper").args(["--non-interactive", "list-updates"]).output().await
+        let output = Command::new("zypper")
+            .args(["--non-interactive", "list-updates"])
+            .output()
+            .await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
         if !output.status.success() {
             return Err(ProviderError::CommandFailed(
@@ -2414,7 +2738,11 @@ impl UpdateProvider for ZypperProvider {
             allow_failure: false,
         }])
     }
-    async fn apply_updates(&self, _items: &[UpdateItem], _tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
+    async fn apply_updates(
+        &self,
+        _items: &[UpdateItem],
+        _tx: mpsc::Sender<UpdateProgress>,
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
 }
@@ -2422,8 +2750,12 @@ impl UpdateProvider for ZypperProvider {
 pub struct FlatpakProvider;
 #[async_trait]
 impl UpdateProvider for FlatpakProvider {
-    fn name(&self) -> &'static str { "Flatpak" }
-    async fn is_available(&self) -> bool { cmd_exists("flatpak").await }
+    fn name(&self) -> &'static str {
+        "Flatpak"
+    }
+    async fn is_available(&self) -> bool {
+        cmd_exists("flatpak").await
+    }
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, ProviderError> {
         let running = get_running_processes().await;
         let output = Command::new("flatpak")
@@ -2459,19 +2791,30 @@ impl UpdateProvider for FlatpakProvider {
         }
         Ok(items)
     }
-    async fn apply_updates(&self, items: &[UpdateItem], progress_tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
+    async fn apply_updates(
+        &self,
+        items: &[UpdateItem],
+        progress_tx: mpsc::Sender<UpdateProgress>,
+    ) -> Result<(), ProviderError> {
         for item in items {
-            let mut child = Command::new("flatpak").args(["update", "-y", &item.name]).stdout(Stdio::piped()).spawn()
+            let mut child = Command::new("flatpak")
+                .args(["update", "-y", &item.name])
+                .stdout(Stdio::piped())
+                .spawn()
                 .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
             if let Some(stdout) = child.stdout.take() {
                 let mut reader = BufReader::new(stdout).lines();
-                while let Some(line) = reader.next_line().await
+                while let Some(line) = reader
+                    .next_line()
+                    .await
                     .map_err(|error| ProviderError::CommandFailed(error.to_string()))?
                 {
                     let _ = progress_tx.send(UpdateProgress::Log(line)).await;
                 }
             }
-            let status = child.wait().await
+            let status = child
+                .wait()
+                .await
                 .map_err(|error| ProviderError::CommandFailed(error.to_string()))?;
             if !status.success() {
                 return Err(ProviderError::CommandFailed(format!(
@@ -2483,20 +2826,34 @@ impl UpdateProvider for FlatpakProvider {
         Ok(())
     }
     async fn get_changelog(&self, item: &UpdateItem) -> Result<String, ProviderError> {
-        let out = Command::new("flatpak").args(["remote-info", "flathub", &item.name]).output().await
+        let out = Command::new("flatpak")
+            .args(["remote-info", "flathub", &item.name])
+            .output()
+            .await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
-        Ok(String::from_utf8_lossy(&out.stdout).lines().take(25).collect::<Vec<_>>().join("\n"))
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .take(25)
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 }
 
 pub struct SnapProvider;
 #[async_trait]
 impl UpdateProvider for SnapProvider {
-    fn name(&self) -> &'static str { "Snap" }
-    async fn is_available(&self) -> bool { cmd_exists("snap").await }
+    fn name(&self) -> &'static str {
+        "Snap"
+    }
+    async fn is_available(&self) -> bool {
+        cmd_exists("snap").await
+    }
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, ProviderError> {
         let running = get_running_processes().await;
-        let output = Command::new("snap").args(["refresh", "--list"]).output().await
+        let output = Command::new("snap")
+            .args(["refresh", "--list"])
+            .output()
+            .await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
         if !output.status.success() {
             return Err(ProviderError::CommandFailed(
@@ -2526,49 +2883,21 @@ impl UpdateProvider for SnapProvider {
         }
         Ok(items)
     }
-    async fn apply_updates(&self, items: &[UpdateItem], progress_tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
-        for item in items {
-            let _ = progress_tx.send(UpdateProgress::Log(format!("[Snap] {} indiriliyor ve kuruluyor (bu islem paket boyutuna gore biraz surebilir)...", item.name))).await;
-            let sudo_child = Command::new("sudo")
-                .args(["-n", "snap", "refresh", &item.name])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn();
-            let sudo_status = match sudo_child {
-                Ok(child) => Some(
-                    stream_child_progress(child, progress_tx.clone())
-                        .await
-                        .map_err(ProviderError::CommandFailed)?,
-                ),
-                Err(_) => None,
-            };
-            let status = match sudo_status {
-                Some(status) if status.success() => status,
-                _ => {
-                    let child = Command::new("pkexec")
-                        .args(["snap", "refresh", &item.name])
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn()
-                        .map_err(|error| ProviderError::CommandFailed(error.to_string()))?;
-                    stream_child_progress(child, progress_tx.clone())
-                        .await
-                        .map_err(ProviderError::CommandFailed)?
-                }
-            };
-            if !status.success() {
-                return Err(ProviderError::CommandFailed(format!(
-                    "Snap güncellemesi başarısız: {}",
-                    item.name
-                )));
-            }
-            let _ = progress_tx
-                .send(UpdateProgress::Log(format!(
-                    "[Snap] {} tamamlandi.",
-                    item.name
-                )))
-                .await;
+    fn privileged_update_commands(&self, items: &[UpdateItem]) -> Option<Vec<PrivilegedCommand>> {
+        if items.is_empty() {
+            return None;
         }
+        Some(vec![PrivilegedCommand::new(
+            "snap",
+            std::iter::once("refresh".to_string())
+                .chain(items.iter().map(|item| item.name.clone())),
+        )])
+    }
+    async fn apply_updates(
+        &self,
+        _items: &[UpdateItem],
+        _progress_tx: mpsc::Sender<UpdateProgress>,
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
 }
@@ -2576,12 +2905,21 @@ impl UpdateProvider for SnapProvider {
 pub struct FwupdProvider;
 #[async_trait]
 impl UpdateProvider for FwupdProvider {
-    fn name(&self) -> &'static str { "fwupd" }
-    async fn is_available(&self) -> bool { cmd_exists("fwupdmgr").await }
+    fn name(&self) -> &'static str {
+        "fwupd"
+    }
+    async fn is_available(&self) -> bool {
+        cmd_exists("fwupdmgr").await
+    }
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, ProviderError> {
-        let output = Command::new("fwupdmgr").args(["get-updates", "--json"]).output().await
+        let output = Command::new("fwupdmgr")
+            .args(["get-updates", "--json"])
+            .output()
+            .await
             .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
-        if output.status.code() == Some(2) { return Ok(Vec::new()); }
+        if output.status.code() == Some(2) {
+            return Ok(Vec::new());
+        }
         if !output.status.success() {
             return Err(ProviderError::CommandFailed(
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -2605,17 +2943,14 @@ impl UpdateProvider for FwupdProvider {
         }
         Ok(items)
     }
-    async fn apply_updates(&self, _items: &[UpdateItem], progress_tx: mpsc::Sender<UpdateProgress>) -> Result<(), ProviderError> {
-        let child = Command::new("fwupdmgr").args(["update", "-y"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
-            .map_err(|e| ProviderError::CommandFailed(e.to_string()))?;
-        let status = stream_child_progress(child, progress_tx)
-            .await
-            .map_err(ProviderError::CommandFailed)?;
-        if !status.success() {
-            return Err(ProviderError::CommandFailed(
-                "fwupd firmware update failed.".into(),
-            ));
-        }
+    fn privileged_update_commands(&self, items: &[UpdateItem]) -> Option<Vec<PrivilegedCommand>> {
+        (!items.is_empty()).then(|| vec![PrivilegedCommand::new("fwupdmgr", ["update", "-y"])])
+    }
+    async fn apply_updates(
+        &self,
+        _items: &[UpdateItem],
+        _progress_tx: mpsc::Sender<UpdateProgress>,
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
 }
@@ -2708,11 +3043,12 @@ pub async fn manage_package_manager(
                 ["remote-add", "--if-not-exists", "flathub", flatpak_remote],
             ),
         ],
-        ("Flatpak", "apt", false) => vec![PrivilegedCommand::new(
-            "apt-get",
-            ["remove", "-y", "--", "flatpak"],
-        )
-        .with_env("DEBIAN_FRONTEND", "noninteractive")],
+        ("Flatpak", "apt", false) => {
+            vec![
+                PrivilegedCommand::new("apt-get", ["remove", "-y", "--", "flatpak"])
+                    .with_env("DEBIAN_FRONTEND", "noninteractive"),
+            ]
+        }
         ("Flatpak", "dnf", true) => vec![
             PrivilegedCommand::new("dnf", ["install", "-y", "--", "flatpak"]),
             PrivilegedCommand::new(
@@ -2721,7 +3057,10 @@ pub async fn manage_package_manager(
             ),
         ],
         ("Flatpak", "dnf", false) => {
-            vec![PrivilegedCommand::new("dnf", ["remove", "-y", "--", "flatpak"])]
+            vec![PrivilegedCommand::new(
+                "dnf",
+                ["remove", "-y", "--", "flatpak"],
+            )]
         }
         ("Flatpak", "pacman", true) => vec![
             PrivilegedCommand::new("pacman", ["-S", "--noconfirm", "--", "flatpak"]),
@@ -2731,13 +3070,13 @@ pub async fn manage_package_manager(
             ),
         ],
         ("Flatpak", "pacman", false) => {
-            vec![PrivilegedCommand::new("pacman", ["-Rns", "--noconfirm", "--", "flatpak"])]
+            vec![PrivilegedCommand::new(
+                "pacman",
+                ["-Rns", "--noconfirm", "--", "flatpak"],
+            )]
         }
         ("Flatpak", "zypper", true) => vec![
-            PrivilegedCommand::new(
-                "zypper",
-                ["--non-interactive", "install", "--", "flatpak"],
-            ),
+            PrivilegedCommand::new("zypper", ["--non-interactive", "install", "--", "flatpak"]),
             PrivilegedCommand::new(
                 "flatpak",
                 ["remote-add", "--if-not-exists", "flathub", flatpak_remote],
@@ -2765,10 +3104,7 @@ pub async fn manage_package_manager(
         ("Snap", "dnf", true) => vec![
             PrivilegedCommand::new("dnf", ["install", "-y", "--", "snapd"]),
             PrivilegedCommand::new("systemctl", ["enable", "--now", "snapd.socket"]),
-            PrivilegedCommand::new(
-                "ln",
-                ["-sf", "/var/lib/snapd/snap", "/snap"],
-            ),
+            PrivilegedCommand::new("ln", ["-sf", "/var/lib/snapd/snap", "/snap"]),
         ],
         ("Snap", "dnf", false) => vec![
             PrivilegedCommand::new("systemctl", ["disable", "--now", "snapd.socket"])
@@ -2776,41 +3112,48 @@ pub async fn manage_package_manager(
             PrivilegedCommand::new("dnf", ["remove", "-y", "--", "snapd"]),
         ],
         ("Snap", "zypper", true) => vec![
-            PrivilegedCommand::new(
-                "zypper",
-                ["--non-interactive", "install", "--", "snapd"],
-            ),
+            PrivilegedCommand::new("zypper", ["--non-interactive", "install", "--", "snapd"]),
             PrivilegedCommand::new("systemctl", ["enable", "--now", "snapd.socket"]),
         ],
         ("Snap", "zypper", false) => vec![
             PrivilegedCommand::new("systemctl", ["disable", "--now", "snapd.socket"])
                 .allow_failure(),
-            PrivilegedCommand::new(
-                "zypper",
-                ["--non-interactive", "remove", "--", "snapd"],
-            ),
+            PrivilegedCommand::new("zypper", ["--non-interactive", "remove", "--", "snapd"]),
         ],
         ("fwupd", "apt", true) => vec![
             PrivilegedCommand::new("apt-get", ["update"]),
             PrivilegedCommand::new("apt-get", ["install", "-y", "--", "fwupd"])
                 .with_env("DEBIAN_FRONTEND", "noninteractive"),
         ],
-        ("fwupd", "apt", false) => vec![PrivilegedCommand::new(
-            "apt-get",
-            ["remove", "-y", "--", "fwupd"],
-        )
-        .with_env("DEBIAN_FRONTEND", "noninteractive")],
+        ("fwupd", "apt", false) => {
+            vec![
+                PrivilegedCommand::new("apt-get", ["remove", "-y", "--", "fwupd"])
+                    .with_env("DEBIAN_FRONTEND", "noninteractive"),
+            ]
+        }
         ("fwupd", "dnf", true) => {
-            vec![PrivilegedCommand::new("dnf", ["install", "-y", "--", "fwupd"])]
+            vec![PrivilegedCommand::new(
+                "dnf",
+                ["install", "-y", "--", "fwupd"],
+            )]
         }
         ("fwupd", "dnf", false) => {
-            vec![PrivilegedCommand::new("dnf", ["remove", "-y", "--", "fwupd"])]
+            vec![PrivilegedCommand::new(
+                "dnf",
+                ["remove", "-y", "--", "fwupd"],
+            )]
         }
         ("fwupd", "pacman", true) => {
-            vec![PrivilegedCommand::new("pacman", ["-S", "--noconfirm", "--", "fwupd"])]
+            vec![PrivilegedCommand::new(
+                "pacman",
+                ["-S", "--noconfirm", "--", "fwupd"],
+            )]
         }
         ("fwupd", "pacman", false) => {
-            vec![PrivilegedCommand::new("pacman", ["-Rns", "--noconfirm", "--", "fwupd"])]
+            vec![PrivilegedCommand::new(
+                "pacman",
+                ["-Rns", "--noconfirm", "--", "fwupd"],
+            )]
         }
         ("fwupd", "zypper", true) => vec![PrivilegedCommand::new(
             "zypper",
@@ -2830,7 +3173,8 @@ pub async fn manage_package_manager(
         }
     };
 
-    root.run_privileged_commands(&commands, Some(log_tx)).await?;
+    root.run_privileged_commands(&commands, Some(log_tx))
+        .await?;
     Ok(format!(
         "{} başarıyla {}.",
         manager_name,
@@ -2861,12 +3205,8 @@ mod tests {
     fn privileged_update_commands_keep_package_names_as_individual_arguments() {
         let package_names = vec!["pkg-one".to_string(), "pkg;not-a-shell-command".to_string()];
         let items: Vec<_> = package_names.iter().map(|name| update_item(name)).collect();
-        let providers: [&dyn UpdateProvider; 4] = [
-            &AptProvider,
-            &PacmanProvider,
-            &DnfProvider,
-            &ZypperProvider,
-        ];
+        let providers: [&dyn UpdateProvider; 4] =
+            [&AptProvider, &PacmanProvider, &DnfProvider, &ZypperProvider];
 
         for provider in providers {
             let commands = provider
@@ -2884,14 +3224,46 @@ mod tests {
 
     #[test]
     fn privileged_update_commands_are_absent_for_empty_selections() {
-        let providers: [&dyn UpdateProvider; 4] = [
+        let providers: [&dyn UpdateProvider; 6] = [
             &AptProvider,
             &PacmanProvider,
             &DnfProvider,
             &ZypperProvider,
+            &SnapProvider,
+            &FwupdProvider,
         ];
         for provider in providers {
             assert!(provider.privileged_update_commands(&[]).is_none());
         }
+    }
+
+    #[test]
+    fn snap_and_firmware_updates_use_the_authorized_command_runner() {
+        let snap_items = [update_item("snap-one"), update_item("snap-two")];
+        let snap_commands = SnapProvider
+            .privileged_update_commands(&snap_items)
+            .expect("Snap updates should use the authorized command runner");
+        assert_eq!(snap_commands[0].program, "snap");
+        assert_eq!(snap_commands[0].args, ["refresh", "snap-one", "snap-two"]);
+
+        let firmware_item = [update_item("firmware")];
+        let firmware_commands = FwupdProvider
+            .privileged_update_commands(&firmware_item)
+            .expect("firmware updates should use the authorized command runner");
+        assert_eq!(firmware_commands[0].program, "fwupdmgr");
+        assert_eq!(firmware_commands[0].args, ["update", "-y"]);
+    }
+
+    #[tokio::test]
+    async fn privileged_commands_require_authorization_before_execution() {
+        let root = RootSession::new();
+        let error = root
+            .run_privileged_commands(
+                &[PrivilegedCommand::new("true", std::iter::empty::<&str>())],
+                None,
+            )
+            .await
+            .expect_err("commands must not trigger an implicit authorization prompt");
+        assert!(error.contains("önceden onaylanmadı"));
     }
 }

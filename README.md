@@ -29,11 +29,14 @@ The updater detects APT (Debian/Ubuntu), Pacman/AUR (Arch), DNF (Fedora/RHEL-fam
 
 Automated CI runs unit tests on Ubuntu 24.04 and cross-compiles the five release targets listed below. Silverblue, Bazzite, and NixOS have not been validated in live VMs in this project environment; support for those systems should be treated as unverified until tested on the target installation. This list is not a guarantee of compatibility with every Linux distribution.
 
-## Release Highlights — v2.3.0
+## Release Highlights — v2.4.0
 
 ### What's New
+- **GitHub Release updates:** CherryPit verifies release SHA-256 digests before replacing its own binary; selected standalone AppImages/executables can be tracked and updated with explicit approval.
+- **Complete GitHub-app localization:** The new GitHub app updater UI has translated strings for all 101 supported languages, using the existing fallback mappings for regional and minority languages.
+- **Hardened AppImage startup:** Avoid an empty library search-path component that could load libraries from the current directory.
 - **Multi-architecture Linux builds:** Release assets target x86_64, ARM64, ARMv7, PowerPC 64-bit little-endian, and IBM Z. The x86_64 AppImage remains available; other targets are distributed as architecture-specific tarballs.
-- **Safer privileged operations:** System commands are passed as executable arguments rather than shell strings, and failures are surfaced.
+- **Shared privilege authorization:** Privileged work uses the application's shared authorization session; Snap and firmware updates use the same command runner, and commands are passed as arguments rather than shell strings.
 - **Expanded system update providers:** Added rpm-ostree support for Silverblue/Bazzite and NixOS channel/flake update flows.
 
 ## Previous Release — v2.2.0
@@ -80,6 +83,16 @@ Download `CherryPit-x86_64.AppImage` from the Releases page and run it with zero
     ./CherryPit-x86_64.AppImage
 
 For a tarball, extract it and run `usr/bin/cherrypit`; per-user installation commands are included in `README-INSTALL.txt`. Tarballs contain dynamically linked GNU/Linux binaries; install the matching architecture's system GUI libraries if they are missing.
+
+## GitHub Release Updates
+
+CherryPit checks its stable GitHub Release during the update scan. It selects the asset for the running architecture, verifies the SHA-256 digest published by GitHub, and only replaces the executable after the user selects the update. System-owned installations require administrator authorization; the app must be restarted after updating. New releases include a standalone executable asset so tarball installations can update without extracting an archive.
+
+The **GitHub Apps** page can track an existing AppImage or standalone executable when you provide its `owner/repo`, installed file, current SemVer version, and exact release asset name (optionally using `{version}` and `{arch}`). Updates are checked against the latest stable release and require an explicit click. Package-manager installs (`.deb`, `.rpm`, Flatpak) and apps distributed as archives are not replaced this way; keep those on their normal package-manager update path. All 101 supported language selections have localized text for this page through CherryPit's existing fallback mappings.
+
+Privileged operations use a shared `RootSession` established at startup or through the explicit authorization control; individual providers do not start their own hidden authorization flow. Snap and firmware updates use this same command runner, and Polkit work is grouped through a helper process.
+
+The GitHub-provided SHA-256 digest detects corrupted or mismatched downloads, but it is not an independent publisher signature and cannot protect against a compromised GitHub account or repository. CherryPit therefore does not install these updates silently. The asset name and architecture must match exactly; an unavailable digest, unexpected asset, or invalid version stops the update.
 
 ## Building from Source
 

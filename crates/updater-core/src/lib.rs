@@ -62,7 +62,7 @@ pub enum UpdateProgress {
     Stage(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivilegedCommand {
     pub program: String,
     pub args: Vec<String>,

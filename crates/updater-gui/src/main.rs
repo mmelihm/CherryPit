@@ -3,8 +3,8 @@ use futures::sink::SinkExt;
 use iced::stream;
 use iced::theme::Palette;
 use iced::widget::{
-    button, checkbox, column, container, horizontal_rule, image, row, scrollable, svg,
-    text_input, vertical_rule, Space,
+    button, checkbox, column, container, horizontal_rule, image, row, scrollable, svg, text_input,
+    vertical_rule, Space,
 };
 use iced::{window, Alignment, Color, Element, Length, Subscription, Task, Theme};
 use std::fs;
@@ -14,12 +14,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use updater_core::{AppDetailMetadata, AppSearchResult, PrivilegedCommand, RiskLevel, UpdateItem, UpdateProgress};
+use updater_core::{
+    AppDetailMetadata, AppSearchResult, PrivilegedCommand, RiskLevel, UpdateItem, UpdateProgress,
+};
 use updater_providers::{
-    cherrypit_icon_path, clean_system_caches, detect_providers, fetch_app_detail_metadata,
-    get_featured_apps, get_installed_applications, hold_package, install_application,
-    install_local_package_file, launch_application, list_held_packages, manage_package_manager, repair_package_locks_and_state, pick_local_package_file, remove_application,
-    search_applications, sync_all_repositories, unhold_package, RootSession,
+    add_github_app, check_cherrypit_update, check_github_apps, cherrypit_icon_path,
+    clean_system_caches, detect_providers, fetch_app_detail_metadata, get_featured_apps,
+    get_installed_applications, github_apps, hold_package, install_application,
+    install_local_package_file, launch_application, list_held_packages, manage_package_manager,
+    pick_github_app_file, pick_local_package_file, remove_application, remove_github_app,
+    repair_package_locks_and_state, run_privileged_helper, search_applications,
+    sync_all_repositories, unhold_package, update_cherrypit, update_github_app, GithubApp,
+    GithubAppUpdate, GithubAppsCheck, RootSession,
 };
 
 const CHERRY_PRIMARY: Color = Color::from_rgb(0.58, 0.09, 0.22);
@@ -160,23 +166,42 @@ fn update_download_progress_from_line(line: &str, state: &mut DownloadProgressSt
                 let clamped = pct.clamp(0.0, 100.0);
                 state.percent = Some(clamped);
                 if let Some(total) = state.total_bytes {
-                    state.downloaded_bytes = Some(((total as f64) * (clamped as f64 / 100.0)) as u64);
+                    state.downloaded_bytes =
+                        Some(((total as f64) * (clamped as f64 / 100.0)) as u64);
                 }
             }
         }
         return;
     }
     let lower = line.to_lowercase();
-    if lower.contains("unpacking") || lower.contains("setting up") || lower.contains(i18n::tr(i18n::Lang::load_saved_or_system(), i18n::MsgKey::AutoMsg1)) || lower.contains("kuruluyor") {
-        state.phase = i18n::tr(i18n::Lang::load_saved_or_system(), i18n::MsgKey::InstallingPhase).into();
+    if lower.contains("unpacking")
+        || lower.contains("setting up")
+        || lower.contains(i18n::tr(
+            i18n::Lang::load_saved_or_system(),
+            i18n::MsgKey::AutoMsg1,
+        ))
+        || lower.contains("kuruluyor")
+    {
+        state.phase = i18n::tr(
+            i18n::Lang::load_saved_or_system(),
+            i18n::MsgKey::InstallingPhase,
+        )
+        .into();
         if state.percent.unwrap_or(0.0) < 75.0 {
             state.percent = Some(75.0);
             if let Some(t) = state.total_bytes {
                 state.downloaded_bytes = Some(((t as f64) * 0.75) as u64);
             }
         }
-    } else if lower.contains("downloading") || lower.contains("get:") || lower.contains("indiriliyor") {
-        state.phase = i18n::tr_fmt(i18n::Lang::load_saved_or_system(), i18n::MsgKey::DownloadProgress, &["", ""]);
+    } else if lower.contains("downloading")
+        || lower.contains("get:")
+        || lower.contains("indiriliyor")
+    {
+        state.phase = i18n::tr_fmt(
+            i18n::Lang::load_saved_or_system(),
+            i18n::MsgKey::DownloadProgress,
+            &["", ""],
+        );
         let next_pct = state.percent.unwrap_or(0.0) + 4.0;
         let clamped = next_pct.min(70.0);
         state.percent = Some(clamped);
@@ -189,7 +214,10 @@ fn update_download_progress_from_line(line: &str, state: &mut DownloadProgressSt
     let tokens: Vec<&str> = line.split_whitespace().collect();
     for (idx, tok) in tokens.iter().enumerate() {
         let trimmed = tok.trim_matches(&['(', ')', '[', ']', ',', ';'][..]);
-        if let Some(num) = trimmed.strip_suffix('%').or_else(|| trimmed.strip_prefix('%')) {
+        if let Some(num) = trimmed
+            .strip_suffix('%')
+            .or_else(|| trimmed.strip_prefix('%'))
+        {
             if let Ok(pct) = num.replace(',', ".").parse::<f32>() {
                 if (0.0..=100.0).contains(&pct) {
                     state.percent = Some(pct);
@@ -206,7 +234,8 @@ fn update_download_progress_from_line(line: &str, state: &mut DownloadProgressSt
                 if t_bytes > 0 {
                     state.downloaded_bytes = Some(d_bytes);
                     state.total_bytes = Some(t_bytes);
-                    state.percent = Some(((d_bytes as f64 / t_bytes as f64) * 100.0).min(100.0) as f32);
+                    state.percent =
+                        Some(((d_bytes as f64 / t_bytes as f64) * 100.0).min(100.0) as f32);
                 }
             }
         } else if let Some((left, right)) = trimmed.split_once('/') {
@@ -215,12 +244,16 @@ fn update_download_progress_from_line(line: &str, state: &mut DownloadProgressSt
                 let pos = s.find(|c: char| c.is_alphabetic())?;
                 Some((s[..pos].to_string(), s[pos..].to_string()))
             };
-            if let (Some((ln, lu)), Some((rn, ru))) = (split_val_unit(left), split_val_unit(right)) {
-                if let (Some(d_bytes), Some(t_bytes)) = (parse_size_token(&ln, &lu), parse_size_token(&rn, &ru)) {
+            if let (Some((ln, lu)), Some((rn, ru))) = (split_val_unit(left), split_val_unit(right))
+            {
+                if let (Some(d_bytes), Some(t_bytes)) =
+                    (parse_size_token(&ln, &lu), parse_size_token(&rn, &ru))
+                {
                     if t_bytes > 0 {
                         state.downloaded_bytes = Some(d_bytes);
                         state.total_bytes = Some(t_bytes);
-                        state.percent = Some(((d_bytes as f64 / t_bytes as f64) * 100.0).min(100.0) as f32);
+                        state.percent =
+                            Some(((d_bytes as f64 / t_bytes as f64) * 100.0).min(100.0) as f32);
                     }
                 }
             }
@@ -228,7 +261,9 @@ fn update_download_progress_from_line(line: &str, state: &mut DownloadProgressSt
 
         // Flatpak bilgi satırındaki toplam boyutu yakala (ör. "161,8 MB")
         if state.total_bytes.is_none() && idx >= 1 {
-            if let Some(t_bytes) = parse_size_token(tokens[idx - 1].trim_start_matches('<'), trimmed) {
+            if let Some(t_bytes) =
+                parse_size_token(tokens[idx - 1].trim_start_matches('<'), trimmed)
+            {
                 if t_bytes >= 1024 && !lower.contains("/s") {
                     state.total_bytes = Some(t_bytes);
                 }
@@ -412,6 +447,21 @@ fn ensure_single_instance() -> bool {
 }
 
 pub fn main() -> iced::Result {
+    if std::env::args().nth(1).as_deref() == Some("--cherrypit-privileged-helper") {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|error| {
+                eprintln!("Yetkili yardımcı çalışma zamanı başlatılamadı: {error}");
+                std::process::exit(1);
+            });
+        if let Err(error) = runtime.block_on(run_privileged_helper()) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     if !ensure_single_instance() {
         return Ok(());
     }
@@ -431,12 +481,21 @@ pub fn main() -> iced::Result {
     .theme(|_| cherry_theme())
     .subscription(App::subscription)
     .window(win_settings)
-                .font(std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").expect("font okunamadi"))
-        .font(std::fs::read("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc").expect("font okunamadi"))
-        .font(std::fs::read("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf").expect("font okunamadi"))
-        .font(std::fs::read("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf").expect("font okunamadi"))
-        .default_font(iced::Font::with_name("DejaVu Sans"))
-        .run_with(App::new);
+    .font(std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").expect("font okunamadi"))
+    .font(
+        std::fs::read("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+            .expect("font okunamadi"),
+    )
+    .font(
+        std::fs::read("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf")
+            .expect("font okunamadi"),
+    )
+    .font(
+        std::fs::read("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf")
+            .expect("font okunamadi"),
+    )
+    .default_font(iced::Font::with_name("DejaVu Sans"))
+    .run_with(App::new);
 
     let _ = fs::remove_file("/tmp/cherrypit.pid");
     res
@@ -449,6 +508,7 @@ enum Page {
     SearchResults,
     AppDetail,
     Updates,
+    GithubApps,
     HeldPackages,
     Maintenance,
     Managers,
@@ -475,6 +535,10 @@ enum JobKind {
         name: String,
         install: bool,
     },
+    GithubAppUpdate {
+        repository: String,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -499,12 +563,32 @@ enum Message {
     LocalPackagePicked(Option<String>),
     FeaturedLoaded(Vec<AppSearchResult>),
     InstalledLoaded(Vec<AppSearchResult>),
+    GithubAppsLoaded(Result<Vec<GithubApp>, String>),
+    GithubAppsChecked(Result<GithubAppsCheck, String>),
+    GithubRepositoryChanged(String),
+    GithubPathChanged(String),
+    GithubVersionChanged(String),
+    GithubAssetChanged(String),
+    PickGithubAppFile,
+    GithubAppFilePicked(Option<String>),
+    AddGithubApp,
+    GithubAppAdded(Result<(), String>),
+    UpdateGithubApp(String, String),
+    RemoveGithubApp(String, String),
+    GithubAppRemoved(Result<(), String>),
     AuthCompleted(Result<(), String>),
     RequestAuth,
     ScanStarted,
     SyncRepos,
     SyncFinished(Result<String, String>),
-    ScanCompleted(Vec<UpdateItem>, Vec<(String, String)>, Vec<String>, Vec<String>, bool, bool),
+    ScanCompleted(
+        Vec<UpdateItem>,
+        Vec<(String, String)>,
+        Vec<String>,
+        Vec<String>,
+        bool,
+        bool,
+    ),
     ToggleItem(usize, bool),
     ToggleSelectAll(bool),
     SelectAllPacman,
@@ -555,6 +639,14 @@ struct App {
     is_loading_featured: bool,
     installed_apps: Vec<AppSearchResult>,
     is_loading_installed: bool,
+    github_apps: Vec<GithubApp>,
+    github_app_updates: Vec<GithubAppUpdate>,
+    github_repository_input: String,
+    github_path_input: String,
+    github_version_input: String,
+    github_asset_input: String,
+    github_apps_error: Option<String>,
+    is_checking_github_apps: bool,
     items: Vec<UpdateItem>,
     held_items: Vec<(String, String)>,
     active_providers: Vec<String>,
@@ -581,7 +673,6 @@ struct App {
     search_gen: u64,
 }
 
-
 fn remap_discover_category(cat: &str, old_lang: i18n::Lang, new_lang: i18n::Lang) -> String {
     let keys = [
         i18n::MsgKey::CatDiscover,
@@ -598,15 +689,18 @@ fn remap_discover_category(cat: &str, old_lang: i18n::Lang, new_lang: i18n::Lang
     cat.to_string()
 }
 
-
-
 impl App {
-
-    fn ltxt<'a>(&self, content: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    fn ltxt<'a>(
+        &self,
+        content: impl iced::widget::text::IntoFragment<'a>,
+    ) -> iced::widget::Text<'a> {
         iced::widget::text(content).font(self.lang.latin_font())
     }
 
-    fn txt<'a>(&self, content: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    fn txt<'a>(
+        &self,
+        content: impl iced::widget::text::IntoFragment<'a>,
+    ) -> iced::widget::Text<'a> {
         iced::widget::text(content)
             .font(self.lang.font())
             .shaping(iced::widget::text::Shaping::Advanced)
@@ -633,6 +727,14 @@ impl App {
             is_loading_featured: true,
             installed_apps: Vec::new(),
             is_loading_installed: true,
+            github_apps: Vec::new(),
+            github_app_updates: Vec::new(),
+            github_repository_input: String::new(),
+            github_path_input: String::new(),
+            github_version_input: String::new(),
+            github_asset_input: String::new(),
+            github_apps_error: None,
+            is_checking_github_apps: false,
             items: Vec::new(),
             held_items: Vec::new(),
             active_providers: Vec::new(),
@@ -667,7 +769,10 @@ impl App {
                     async move { auth_session.authenticate().await },
                     Message::AuthCompleted,
                 ),
-                Task::perform(get_featured_apps(i18n::tr(lang, i18n::MsgKey::CatDiscover)), Message::FeaturedLoaded),
+                Task::perform(
+                    get_featured_apps(i18n::tr(lang, i18n::MsgKey::CatDiscover)),
+                    Message::FeaturedLoaded,
+                ),
                 Task::perform(get_installed_applications(), Message::InstalledLoaded),
                 Task::perform(scan_all_sources(), |(items, held, provs, errs, ts, tmr)| {
                     Message::ScanCompleted(items, held, provs, errs, ts, tmr)
@@ -762,11 +867,16 @@ impl App {
                             Message::InstalledLoaded,
                         );
                     }
+                    Page::GithubApps => {
+                        self.is_checking_github_apps = true;
+                        self.github_apps_error = None;
+                        return Task::batch([
+                            Task::perform(async { github_apps() }, Message::GithubAppsLoaded),
+                            Task::perform(check_github_apps(), Message::GithubAppsChecked),
+                        ]);
+                    }
                     Page::Managers => {
-                        return Task::perform(
-                            collect_managers_overview(),
-                            Message::ManagersLoaded,
-                        );
+                        return Task::perform(collect_managers_overview(), Message::ManagersLoaded);
                     }
                     _ => {}
                 }
@@ -838,25 +948,150 @@ impl App {
                 self.installed_apps = apps;
                 Task::none()
             }
+            Message::GithubAppsLoaded(result) => {
+                match result {
+                    Ok(apps) => self.github_apps = apps,
+                    Err(error) => self.github_apps_error = Some(error),
+                }
+                Task::none()
+            }
+            Message::GithubAppsChecked(result) => {
+                self.is_checking_github_apps = false;
+                match result {
+                    Ok(check) => {
+                        self.github_app_updates = check.updates;
+                        if !check.errors.is_empty() {
+                            self.github_apps_error = Some(check.errors.join("\n"));
+                        } else {
+                            self.github_apps_error = None;
+                        }
+                    }
+                    Err(error) => self.github_apps_error = Some(error),
+                }
+                Task::none()
+            }
+            Message::GithubRepositoryChanged(value) => {
+                self.github_repository_input = value;
+                Task::none()
+            }
+            Message::GithubPathChanged(value) => {
+                self.github_path_input = value;
+                Task::none()
+            }
+            Message::GithubVersionChanged(value) => {
+                self.github_version_input = value;
+                Task::none()
+            }
+            Message::GithubAssetChanged(value) => {
+                self.github_asset_input = value;
+                Task::none()
+            }
+            Message::PickGithubAppFile => {
+                Task::perform(pick_github_app_file(), Message::GithubAppFilePicked)
+            }
+            Message::GithubAppFilePicked(path) => {
+                if let Some(path) = path {
+                    self.github_path_input = path;
+                }
+                Task::none()
+            }
+            Message::AddGithubApp => {
+                let app = GithubApp {
+                    repository: self.github_repository_input.trim().to_string(),
+                    path: self.github_path_input.trim().to_string(),
+                    current_version: self.github_version_input.trim().to_string(),
+                    asset_template: self.github_asset_input.trim().to_string(),
+                };
+                if app.repository.is_empty()
+                    || app.path.is_empty()
+                    || app.current_version.is_empty()
+                    || app.asset_template.is_empty()
+                {
+                    self.github_apps_error = Some(
+                        "Depo, dosya yolu, kurulu sürüm ve release dosya adı gereklidir.".into(),
+                    );
+                    return Task::none();
+                }
+                Task::perform(async move { add_github_app(app) }, Message::GithubAppAdded)
+            }
+            Message::GithubAppAdded(result) => match result {
+                Ok(()) => {
+                    self.github_repository_input.clear();
+                    self.github_path_input.clear();
+                    self.github_version_input.clear();
+                    self.github_asset_input.clear();
+                    self.github_apps_error = None;
+                    self.is_checking_github_apps = true;
+                    Task::batch([
+                        Task::perform(async { github_apps() }, Message::GithubAppsLoaded),
+                        Task::perform(check_github_apps(), Message::GithubAppsChecked),
+                    ])
+                }
+                Err(error) => {
+                    self.github_apps_error = Some(error);
+                    Task::none()
+                }
+            },
+            Message::UpdateGithubApp(repository, path) => {
+                if self.active_job.is_some() {
+                    return Task::none();
+                }
+                self.job_counter += 1;
+                self.show_console = true;
+                self.logs.clear();
+                self.logs.push(format!(
+                    "{} için GitHub Release güncellemesi hazırlanıyor...",
+                    repository
+                ));
+                self.download_progress = DownloadProgressState::default();
+                self.spinner_angle = 0.0;
+                self.active_job = Some(ActiveJob {
+                    id: self.job_counter,
+                    kind: JobKind::GithubAppUpdate { repository, path },
+                    root: self.root_session.clone(),
+                    cancel_flag: Arc::new(AtomicBool::new(false)),
+                });
+                Task::none()
+            }
+            Message::RemoveGithubApp(repository, path) => Task::perform(
+                async move { remove_github_app(&repository, &path) },
+                Message::GithubAppRemoved,
+            ),
+            Message::GithubAppRemoved(result) => match result {
+                Ok(()) => {
+                    self.github_apps_error = None;
+                    Task::perform(async { github_apps() }, Message::GithubAppsLoaded)
+                }
+                Err(error) => {
+                    self.github_apps_error = Some(error);
+                    Task::none()
+                }
+            },
             Message::ToggleConsole => {
                 self.show_console = !self.show_console;
                 Task::none()
             }
             Message::RequestAuth => {
                 let rs = self.root_session.clone();
-                Task::perform(async move { rs.authenticate().await }, Message::AuthCompleted)
+                Task::perform(
+                    async move { rs.authenticate().await },
+                    Message::AuthCompleted,
+                )
             }
             Message::AuthCompleted(res) => {
                 match res {
                     Ok(()) => {
                         self.is_authenticated = true;
-                        self.logs.push(
-                            i18n::tr(self.lang, i18n::MsgKey::AutoMsg2).into(),
-                        );
+                        self.logs
+                            .push(i18n::tr(self.lang, i18n::MsgKey::AutoMsg2).into());
                     }
                     Err(e) => {
                         self.is_authenticated = false;
-                        self.logs.push(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg3, &[&(e).to_string()]));
+                        self.logs.push(i18n::tr_fmt(
+                            self.lang,
+                            i18n::MsgKey::AutoMsg3,
+                            &[&(e).to_string()],
+                        ));
                     }
                 }
                 Task::none()
@@ -864,9 +1099,13 @@ impl App {
             Message::SyncRepos => {
                 self.is_syncing = true;
                 self.show_console = true;
-                self.logs.push(i18n::tr(self.lang, i18n::MsgKey::RefreshingRepos).into());
+                self.logs
+                    .push(i18n::tr(self.lang, i18n::MsgKey::RefreshingRepos).into());
                 let rs = self.root_session.clone();
-                Task::perform(async move { sync_all_repositories(&rs).await }, Message::SyncFinished)
+                Task::perform(
+                    async move { sync_all_repositories(&rs).await },
+                    Message::SyncFinished,
+                )
             }
             Message::SyncFinished(res) => {
                 self.is_syncing = false;
@@ -957,12 +1196,16 @@ impl App {
                 self.is_unpacking = false;
                 self.show_console = true;
                 self.logs.clear();
-                self.logs.push(format!("{} paket yöneticisi kuruluyor...", name));
+                self.logs
+                    .push(format!("{} paket yöneticisi kuruluyor...", name));
                 self.download_progress = DownloadProgressState::default();
                 self.spinner_angle = 0.0;
                 self.active_job = Some(ActiveJob {
                     id: self.job_counter,
-                    kind: JobKind::ManageManager { name, install: true },
+                    kind: JobKind::ManageManager {
+                        name,
+                        install: true,
+                    },
                     root: self.root_session.clone(),
                     cancel_flag: Arc::new(AtomicBool::new(false)),
                 });
@@ -976,12 +1219,16 @@ impl App {
                 self.is_unpacking = false;
                 self.show_console = true;
                 self.logs.clear();
-                self.logs.push(format!("{} paket yöneticisi kaldırılıyor...", name));
+                self.logs
+                    .push(format!("{} paket yöneticisi kaldırılıyor...", name));
                 self.download_progress = DownloadProgressState::default();
                 self.spinner_angle = 0.0;
                 self.active_job = Some(ActiveJob {
                     id: self.job_counter,
-                    kind: JobKind::ManageManager { name, install: false },
+                    kind: JobKind::ManageManager {
+                        name,
+                        install: false,
+                    },
                     root: self.root_session.clone(),
                     cancel_flag: Arc::new(AtomicBool::new(false)),
                 });
@@ -999,7 +1246,8 @@ impl App {
                 self.show_console = true;
                 self.maintainer_notes.clear();
                 self.logs.clear();
-                self.logs.push(i18n::tr(self.lang, i18n::MsgKey::AutoMsg6).into());
+                self.logs
+                    .push(i18n::tr(self.lang, i18n::MsgKey::AutoMsg6).into());
                 self.download_progress = DownloadProgressState::default();
                 self.spinner_angle = 0.0;
                 self.active_job = Some(ActiveJob {
@@ -1017,11 +1265,11 @@ impl App {
                 if let Some(job) = &self.active_job {
                     job.cancel_flag.store(true, Ordering::SeqCst);
                     if self.is_unpacking {
-                        self.logs.push(
-                            i18n::tr(self.lang, i18n::MsgKey::AutoMsg7).into(),
-                        );
+                        self.logs
+                            .push(i18n::tr(self.lang, i18n::MsgKey::AutoMsg7).into());
                     } else {
-                        self.logs.push(i18n::tr(self.lang, i18n::MsgKey::AutoMsg8).into());
+                        self.logs
+                            .push(i18n::tr(self.lang, i18n::MsgKey::AutoMsg8).into());
                     }
                 }
                 Task::none()
@@ -1036,7 +1284,10 @@ impl App {
                     return Task::none();
                 }
                 update_download_progress_from_line(&line, &mut self.download_progress);
-                if line.starts_with("__TOTAL_BYTES__:") || line.starts_with("dlstatus:") || line.starts_with("pmstatus:") {
+                if line.starts_with("__TOTAL_BYTES__:")
+                    || line.starts_with("dlstatus:")
+                    || line.starts_with("pmstatus:")
+                {
                     return Task::none();
                 }
                 let lower = line.to_lowercase();
@@ -1065,7 +1316,10 @@ impl App {
                     || line.contains("[Waiting");
                 if is_progress {
                     if let Some(last) = self.logs.last_mut() {
-                        if last.contains('%') || last.contains("[Working]") || last.contains("[Connecting") {
+                        if last.contains('%')
+                            || last.contains("[Working]")
+                            || last.contains("[Connecting")
+                        {
                             *last = line;
                         } else {
                             self.logs.push(line);
@@ -1088,7 +1342,8 @@ impl App {
 
                 match result {
                     Ok(()) => {
-                        self.logs.push(i18n::tr(self.lang, i18n::MsgKey::AutoMsg11).into());
+                        self.logs
+                            .push(i18n::tr(self.lang, i18n::MsgKey::AutoMsg11).into());
                         // Sayfayı zıplatmadan yerinde durum güncellemesi (GNOME Software şikayeti çözümü)
                         match &job_kind {
                             Some(JobKind::InstallApp { name, .. }) => {
@@ -1118,13 +1373,25 @@ impl App {
                             ));
                         }
                         if let Some(JobKind::Updates { items: updated, .. }) = &job_kind {
-                            self.items.retain(|it| !updated.iter().any(|u| u.id == it.id));
+                            self.items
+                                .retain(|it| !updated.iter().any(|u| u.id == it.id));
                             self.is_scanning = true;
                             tasks.push(Task::perform(
                                 scan_all_sources(),
                                 |(items, held, provs, errs, ts, tmr)| {
                                     Message::ScanCompleted(items, held, provs, errs, ts, tmr)
                                 },
+                            ));
+                        }
+                        if matches!(job_kind, Some(JobKind::GithubAppUpdate { .. })) {
+                            self.is_checking_github_apps = true;
+                            tasks.push(Task::perform(
+                                async { github_apps() },
+                                Message::GithubAppsLoaded,
+                            ));
+                            tasks.push(Task::perform(
+                                check_github_apps(),
+                                Message::GithubAppsChecked,
                             ));
                         }
                         return Task::batch(tasks);
@@ -1138,7 +1405,11 @@ impl App {
                     let name = item.name.clone();
                     self.show_console = true;
                     self.logs.clear();
-                    self.logs.push(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg12, &[&(name).to_string()]));
+                    self.logs.push(i18n::tr_fmt(
+                        self.lang,
+                        i18n::MsgKey::AutoMsg12,
+                        &[&(name).to_string()],
+                    ));
                     let lang = self.lang;
                     return Task::perform(
                         async move {
@@ -1159,20 +1430,32 @@ impl App {
                 self.logs.clear();
                 match res {
                     Ok(notes) => {
-                        self.logs.push(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg14, &[&(name).to_string()]));
+                        self.logs.push(i18n::tr_fmt(
+                            self.lang,
+                            i18n::MsgKey::AutoMsg14,
+                            &[&(name).to_string()],
+                        ));
                         for l in notes.lines() {
                             self.logs.push(l.to_string());
                         }
                     }
-                    Err(e) => self.logs.push(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg15, &[&(name).to_string(), &(e).to_string()])),
+                    Err(e) => self.logs.push(i18n::tr_fmt(
+                        self.lang,
+                        i18n::MsgKey::AutoMsg15,
+                        &[&(name).to_string(), &(e).to_string()],
+                    )),
                 }
                 Task::none()
             }
             Message::RunRepair => {
                 self.show_console = true;
-                self.logs.push(i18n::tr(self.lang, i18n::MsgKey::AutoMsg16).into());
+                self.logs
+                    .push(i18n::tr(self.lang, i18n::MsgKey::AutoMsg16).into());
                 let rs = self.root_session.clone();
-                Task::perform(async move { repair_system_with_session(&rs).await }, Message::RepairFinished)
+                Task::perform(
+                    async move { repair_system_with_session(&rs).await },
+                    Message::RepairFinished,
+                )
             }
             Message::RepairFinished(res) => {
                 match res {
@@ -1189,13 +1472,20 @@ impl App {
                 self.logs
                     .push(i18n::tr(self.lang, i18n::MsgKey::AutoMsg17).into());
                 let rs = self.root_session.clone();
-                Task::perform(async move { clean_system_caches(&rs).await }, Message::CleanupFinished)
+                Task::perform(
+                    async move { clean_system_caches(&rs).await },
+                    Message::CleanupFinished,
+                )
             }
             Message::CleanupFinished(res) => {
                 match res {
                     Ok(msg) => {
                         self.is_authenticated = true;
-                        self.logs.push(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg18, &[&(msg).to_string()]));
+                        self.logs.push(i18n::tr_fmt(
+                            self.lang,
+                            i18n::MsgKey::AutoMsg18,
+                            &[&(msg).to_string()],
+                        ));
                     }
                     Err(e) => self.errors.push(e),
                 }
@@ -1219,7 +1509,11 @@ impl App {
                 match res {
                     Ok(msg) => {
                         self.is_authenticated = true;
-                        self.logs.push(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg19, &[&(msg).to_string()]));
+                        self.logs.push(i18n::tr_fmt(
+                            self.lang,
+                            i18n::MsgKey::AutoMsg19,
+                            &[&(msg).to_string()],
+                        ));
                         return Task::perform(
                             scan_all_sources(),
                             |(items, held, provs, errs, ts, tmr)| {
@@ -1227,13 +1521,21 @@ impl App {
                             },
                         );
                     }
-                    Err(e) => self.logs.push(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg3, &[&(e).to_string()])),
+                    Err(e) => self.logs.push(i18n::tr_fmt(
+                        self.lang,
+                        i18n::MsgKey::AutoMsg3,
+                        &[&(e).to_string()],
+                    )),
                 }
                 Task::none()
             }
             Message::UnholdItem(prov, name) => {
                 self.show_console = true;
-                self.logs.push(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg20, &[&(name).to_string()]));
+                self.logs.push(i18n::tr_fmt(
+                    self.lang,
+                    i18n::MsgKey::AutoMsg20,
+                    &[&(name).to_string()],
+                ));
                 let rs = self.root_session.clone();
                 Task::perform(
                     async move { unhold_package(&rs, &prov, &name).await },
@@ -1244,7 +1546,11 @@ impl App {
                 match res {
                     Ok(msg) => {
                         self.is_authenticated = true;
-                        self.logs.push(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg21, &[&(msg).to_string()]));
+                        self.logs.push(i18n::tr_fmt(
+                            self.lang,
+                            i18n::MsgKey::AutoMsg21,
+                            &[&(msg).to_string()],
+                        ));
                         return Task::perform(
                             scan_all_sources(),
                             |(items, held, provs, errs, ts, tmr)| {
@@ -1252,14 +1558,19 @@ impl App {
                             },
                         );
                     }
-                    Err(e) => self.logs.push(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg3, &[&(e).to_string()])),
+                    Err(e) => self.logs.push(i18n::tr_fmt(
+                        self.lang,
+                        i18n::MsgKey::AutoMsg3,
+                        &[&(e).to_string()],
+                    )),
                 }
                 Task::none()
             }
             Message::SearchQueryChanged(q) => {
                 self.search_query = q;
                 if self.search_query.trim().is_empty() && self.current_page == Page::SearchResults {
-                    self.current_page = Page::Discover(i18n::tr(self.lang, i18n::MsgKey::SearchTitle).into());
+                    self.current_page =
+                        Page::Discover(i18n::tr(self.lang, i18n::MsgKey::SearchTitle).into());
                 }
                 Task::none()
             }
@@ -1272,10 +1583,13 @@ impl App {
                 let gen = self.search_gen;
                 self.current_page = Page::SearchResults;
                 self.is_searching_apps = true;
-                Task::perform(async move {
-                    let res = search_applications(q).await;
-                    (gen, res)
-                }, |(g, r)| Message::AppSearchCompleted(g, r))
+                Task::perform(
+                    async move {
+                        let res = search_applications(q).await;
+                        (gen, res)
+                    },
+                    |(g, r)| Message::AppSearchCompleted(g, r),
+                )
             }
             Message::CancelAppSearch => {
                 self.search_gen += 1;
@@ -1296,7 +1610,8 @@ impl App {
                 self.job_counter += 1;
                 self.show_console = true;
                 self.logs.clear();
-                self.logs.push(format!("{} ({}) kuruluyor...", name, provider));
+                self.logs
+                    .push(format!("{} ({}) kuruluyor...", name, provider));
                 self.download_progress = DownloadProgressState::default();
                 self.spinner_angle = 0.0;
                 self.active_job = Some(ActiveJob {
@@ -1318,7 +1633,11 @@ impl App {
                 self.job_counter += 1;
                 self.show_console = true;
                 self.logs.clear();
-                self.logs.push(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg22, &[&(name).to_string(), &(provider).to_string()]));
+                self.logs.push(i18n::tr_fmt(
+                    self.lang,
+                    i18n::MsgKey::AutoMsg22,
+                    &[&(name).to_string(), &(provider).to_string()],
+                ));
                 self.download_progress = DownloadProgressState::default();
                 self.spinner_angle = 0.0;
                 self.active_job = Some(ActiveJob {
@@ -1333,7 +1652,8 @@ impl App {
     }
 
     fn render_circular_download_ring<'a>(&self, size: u16, compact: bool) -> Element<'a, Message> {
-        let svg_markup = build_progress_ring_svg(self.download_progress.percent, self.spinner_angle);
+        let svg_markup =
+            build_progress_ring_svg(self.download_progress.percent, self.spinner_angle);
         let handle = svg::Handle::from_memory(svg_markup.into_bytes());
         let ring_svg = svg(handle).width(size).height(size);
 
@@ -1490,12 +1810,24 @@ impl App {
             self.render_circular_download_ring(34, true)
         } else if app.installed {
             row![
-                button(container(self.txt(i18n::tr(self.lang, i18n::MsgKey::OpenApp)).size(12)).center_x(Length::Fill))
+                button(
+                    container(
+                        self.txt(i18n::tr(self.lang, i18n::MsgKey::OpenApp))
+                            .size(12)
+                    )
+                    .center_x(Length::Fill)
+                )
                 .style(cherry_button_style)
                 .on_press(Message::LaunchApp(prov.clone(), pkg.clone()))
                 .width(56)
                 .padding([6, 8]),
-                button(container(self.txt(i18n::tr(self.lang, i18n::MsgKey::RemovePackage)).size(12)).center_x(Length::Fill))
+                button(
+                    container(
+                        self.txt(i18n::tr(self.lang, i18n::MsgKey::RemovePackage))
+                            .size(12)
+                    )
+                    .center_x(Length::Fill)
+                )
                 .style(subtle_button_style)
                 .on_press_maybe(if is_busy {
                     None
@@ -1508,7 +1840,13 @@ impl App {
             .spacing(6)
             .into()
         } else {
-            button(container(self.txt(i18n::tr(self.lang, i18n::MsgKey::InstallPackage)).size(12)).center_x(Length::Fill))
+            button(
+                container(
+                    self.txt(i18n::tr(self.lang, i18n::MsgKey::InstallPackage))
+                        .size(12),
+                )
+                .center_x(Length::Fill),
+            )
             .style(cherry_button_style)
             .on_press_maybe(if is_busy {
                 None
@@ -1533,17 +1871,17 @@ impl App {
         };
 
         let source_label = if app.alternatives.len() > 1 {
-            format!("{} (+{} kaynak)", app.provider_name, app.alternatives.len() - 1)
+            format!(
+                "{} (+{} kaynak)",
+                app.provider_name,
+                app.alternatives.len() - 1
+            )
         } else {
             app.provider_name.clone()
         };
 
         let app_info_col = column![
-            row![
-                self.ltxt(&app.title).size(15),
-                status_tag,
-            ]
-            .align_y(Alignment::Center),
+            row![self.ltxt(&app.title).size(15), status_tag,].align_y(Alignment::Center),
             self.ltxt(source_label)
                 .size(11)
                 .color(Color::from_rgb(0.85, 0.42, 0.55)),
@@ -1576,7 +1914,11 @@ impl App {
             .into()
     }
 
-    fn render_app_grid<'a>(&self, apps: &'a [AppSearchResult], is_busy: bool) -> Element<'a, Message> {
+    fn render_app_grid<'a>(
+        &self,
+        apps: &'a [AppSearchResult],
+        is_busy: bool,
+    ) -> Element<'a, Message> {
         let mut grid = column![].spacing(14);
         for chunk in apps.chunks(3) {
             let mut r = row![].spacing(14);
@@ -1592,8 +1934,6 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-
-
         let is_busy = self.active_job.is_some();
         let critical_count = self
             .items
@@ -1602,15 +1942,26 @@ impl App {
             .count();
         let selected_count = self.items.iter().filter(|i| i.selected).count();
 
-        let total_pacman = self.items.iter().filter(|i| i.provider_name == "Pacman").count();
+        let total_pacman = self
+            .items
+            .iter()
+            .filter(|i| i.provider_name == "Pacman")
+            .count();
         let selected_pacman = self
             .items
             .iter()
             .filter(|i| i.provider_name == "Pacman" && i.selected)
             .count();
-        let partial_arch_warning = total_pacman > 0 && selected_pacman > 0 && selected_pacman < total_pacman;
+        let partial_arch_warning =
+            total_pacman > 0 && selected_pacman > 0 && selected_pacman < total_pacman;
 
-        let categories = [i18n::tr(self.lang, i18n::MsgKey::CatDiscover), i18n::tr(self.lang, i18n::MsgKey::CatFeatured), i18n::tr(self.lang, i18n::MsgKey::CatProductivity), i18n::tr(self.lang, i18n::MsgKey::CatDevelopment), i18n::tr(self.lang, i18n::MsgKey::CatGames)];
+        let categories = [
+            i18n::tr(self.lang, i18n::MsgKey::CatDiscover),
+            i18n::tr(self.lang, i18n::MsgKey::CatFeatured),
+            i18n::tr(self.lang, i18n::MsgKey::CatProductivity),
+            i18n::tr(self.lang, i18n::MsgKey::CatDevelopment),
+            i18n::tr(self.lang, i18n::MsgKey::CatGames),
+        ];
         let mut sidebar_items = column![
             row![
                 self.render_brand_logo(),
@@ -1657,7 +2008,11 @@ impl App {
         let installed_label = if self.installed_apps.is_empty() {
             i18n::tr(self.lang, i18n::MsgKey::InstalledAppsTitle).to_string()
         } else {
-            format!("{} ({})", i18n::tr(self.lang, i18n::MsgKey::InstalledAppsTitle), self.installed_apps.len())
+            format!(
+                "{} ({})",
+                i18n::tr(self.lang, i18n::MsgKey::InstalledAppsTitle),
+                self.installed_apps.len()
+            )
         };
         sidebar_items = sidebar_items.push(
             button(self.txt(installed_label).size(14))
@@ -1670,7 +2025,11 @@ impl App {
         let upd_label = if self.items.is_empty() {
             i18n::tr(self.lang, i18n::MsgKey::UpdatesTitle).to_string()
         } else {
-            format!("{} ({})", i18n::tr(self.lang, i18n::MsgKey::UpdatesTitle), self.items.len())
+            format!(
+                "{} ({})",
+                i18n::tr(self.lang, i18n::MsgKey::UpdatesTitle),
+                self.items.len()
+            )
         };
         sidebar_items = sidebar_items.push(
             button(self.txt(upd_label).size(14))
@@ -1680,7 +2039,22 @@ impl App {
                 .on_press(Message::SelectPage(Page::Updates)),
         );
 
-        let held_label = i18n::tr_fmt(self.lang, i18n::MsgKey::HeldPackagesFmt, &[&self.held_items.len().to_string()]);
+        sidebar_items = sidebar_items.push(
+            button(
+                self.txt(i18n::tr(self.lang, i18n::MsgKey::GithubAppsTitle))
+                    .size(14),
+            )
+            .width(Length::Fill)
+            .padding([9, 14])
+            .style(sidebar_nav_style(self.current_page == Page::GithubApps))
+            .on_press(Message::SelectPage(Page::GithubApps)),
+        );
+
+        let held_label = i18n::tr_fmt(
+            self.lang,
+            i18n::MsgKey::HeldPackagesFmt,
+            &[&self.held_items.len().to_string()],
+        );
         sidebar_items = sidebar_items.push(
             button(self.txt(held_label).size(14))
                 .width(Length::Fill)
@@ -1690,19 +2064,25 @@ impl App {
         );
 
         sidebar_items = sidebar_items.push(
-            button(self.txt(i18n::tr(self.lang, i18n::MsgKey::MaintenanceTitle)).size(14))
-                .width(Length::Fill)
-                .padding([9, 14])
-                .style(sidebar_nav_style(self.current_page == Page::Maintenance))
-                .on_press(Message::SelectPage(Page::Maintenance)),
+            button(
+                self.txt(i18n::tr(self.lang, i18n::MsgKey::MaintenanceTitle))
+                    .size(14),
+            )
+            .width(Length::Fill)
+            .padding([9, 14])
+            .style(sidebar_nav_style(self.current_page == Page::Maintenance))
+            .on_press(Message::SelectPage(Page::Maintenance)),
         );
 
         sidebar_items = sidebar_items.push(
-            button(self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersTitle)).size(14))
-                .width(Length::Fill)
-                .padding([9, 14])
-                .style(sidebar_nav_style(self.current_page == Page::Managers))
-                .on_press(Message::SelectPage(Page::Managers)),
+            button(
+                self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersTitle))
+                    .size(14),
+            )
+            .width(Length::Fill)
+            .padding([9, 14])
+            .style(sidebar_nav_style(self.current_page == Page::Managers))
+            .on_press(Message::SelectPage(Page::Managers)),
         );
 
         let lang_arrow = if self.lang_picker_open { "▲" } else { "▼" };
@@ -1712,7 +2092,9 @@ impl App {
                     .font(self.lang.font())
                     .size(13)
                     .width(Length::Fill),
-                iced::widget::text(lang_arrow).font(self.lang.latin_font()).size(11),
+                iced::widget::text(lang_arrow)
+                    .font(self.lang.latin_font())
+                    .size(11),
             ]
             .align_y(iced::Alignment::Center),
         )
@@ -1754,9 +2136,8 @@ impl App {
             }
 
             if match_count == 0 {
-                lang_list_col = lang_list_col.push(
-                    container(self.txt("—").size(12)).padding([4, 8]),
-                );
+                lang_list_col =
+                    lang_list_col.push(container(self.txt("—").size(12)).padding([4, 8]));
             }
 
             let picker_panel = container(
@@ -1774,13 +2155,13 @@ impl App {
         sidebar_items = sidebar_items.push(Space::with_height(Length::Fill));
 
         sidebar_items = sidebar_items.push(
-            button(self.txt(if self.is_authenticated {
+            button(
+                self.txt(if self.is_authenticated {
                     i18n::tr(self.lang, i18n::MsgKey::AuthActive)
                 } else {
                     i18n::tr(self.lang, i18n::MsgKey::RequestAuth)
                 })
-                .size(13)
-                ,
+                .size(13),
             )
             .width(Length::Fill)
             .padding([8, 12])
@@ -1797,13 +2178,13 @@ impl App {
         );
 
         sidebar_items = sidebar_items.push(
-            button(self.txt(if self.show_console {
+            button(
+                self.txt(if self.show_console {
                     "Konsolu Gizle"
                 } else {
                     i18n::tr(self.lang, i18n::MsgKey::ShowConsole)
                 })
-                .size(13)
-                ,
+                .size(13),
             )
             .width(Length::Fill)
             .padding([8, 12])
@@ -1821,29 +2202,41 @@ impl App {
             });
 
         let search_btn = if self.is_searching_apps {
-            button(container(self.txt(i18n::tr(self.lang, i18n::MsgKey::CancelAction))).center_x(Length::Fill))
-                .style(subtle_button_style)
-                .on_press(Message::CancelAppSearch)
-                .width(80)
-                .padding([10, 12])
+            button(
+                container(self.txt(i18n::tr(self.lang, i18n::MsgKey::CancelAction)))
+                    .center_x(Length::Fill),
+            )
+            .style(subtle_button_style)
+            .on_press(Message::CancelAppSearch)
+            .width(80)
+            .padding([10, 12])
         } else {
-            button(container(self.txt(i18n::tr(self.lang, i18n::MsgKey::SearchBtn))).center_x(Length::Fill))
-                .style(cherry_button_style)
-                .on_press(Message::RunAppSearch)
-                .width(80)
-                .padding([10, 12])
+            button(
+                container(self.txt(i18n::tr(self.lang, i18n::MsgKey::SearchBtn)))
+                    .center_x(Length::Fill),
+            )
+            .style(cherry_button_style)
+            .on_press(Message::RunAppSearch)
+            .width(80)
+            .padding([10, 12])
         };
 
         let search_input = text_input(
             i18n::tr(self.lang, i18n::MsgKey::SearchPlaceholder),
-            &self.search_query
+            &self.search_query,
         )
         .on_input(Message::SearchQueryChanged)
         .on_submit(Message::RunAppSearch)
         .padding(10)
         .width(Length::Fill);
 
-        let local_pkg_btn = button(container(self.txt(i18n::tr(self.lang, i18n::MsgKey::LocalPkgInstall)).size(13)).center_x(Length::Fill))
+        let local_pkg_btn = button(
+            container(
+                self.txt(i18n::tr(self.lang, i18n::MsgKey::LocalPkgInstall))
+                    .size(13),
+            )
+            .center_x(Length::Fill),
+        )
         .style(subtle_button_style)
         .on_press_maybe(if is_busy {
             None
@@ -1853,7 +2246,14 @@ impl App {
         .width(195)
         .padding([10, 10]);
 
-        let refresh_btn = button(container(self.txt(if self.is_scanning { i18n::tr(self.lang, i18n::MsgKey::ScanningShort) } else { i18n::tr(self.lang, i18n::MsgKey::RefreshBtn) })).center_x(Length::Fill))
+        let refresh_btn = button(
+            container(self.txt(if self.is_scanning {
+                i18n::tr(self.lang, i18n::MsgKey::ScanningShort)
+            } else {
+                i18n::tr(self.lang, i18n::MsgKey::RefreshBtn)
+            }))
+            .center_x(Length::Fill),
+        )
         .style(subtle_button_style)
         .on_press_maybe(if self.is_scanning || is_busy {
             None
@@ -1880,10 +2280,13 @@ impl App {
                         self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg24))
                             .size(13),
                         Space::with_width(Length::Fill),
-                        button(self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg25)).size(12))
-                            .style(cherry_button_style)
-                            .on_press(Message::SelectAllPacman)
-                            .padding([6, 12]),
+                        button(
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg25))
+                                .size(12)
+                        )
+                        .style(cherry_button_style)
+                        .on_press(Message::SelectAllPacman)
+                        .padding([6, 12]),
                     ]
                     .align_y(Alignment::Center),
                 )
@@ -1902,16 +2305,16 @@ impl App {
         }
 
         if !self.maintainer_notes.is_empty() {
-            let mut note_col =
-                column![self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg26)).size(15)].spacing(4);
+            let mut note_col = column![self
+                .txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg26))
+                .size(15)]
+            .spacing(4);
             for note in &self.maintainer_notes {
                 note_col = note_col.push(self.txt(format!("• {}", note)).size(13));
             }
-            content_col = content_col.push(
-                container(note_col)
-                    .padding(12)
-                    .width(Length::Fill)
-                    .style(|_theme| container::Style {
+            content_col =
+                content_col.push(container(note_col).padding(12).width(Length::Fill).style(
+                    |_theme| container::Style {
                         background: Some(Color::from_rgb(0.28, 0.20, 0.08).into()),
                         border: iced::Border {
                             radius: 10.0.into(),
@@ -1919,12 +2322,15 @@ impl App {
                             color: Color::from_rgb(0.85, 0.65, 0.25),
                         },
                         ..Default::default()
-                    }),
-            );
+                    },
+                ));
         }
 
         if !self.errors.is_empty() {
-            let mut err_col = column![self.txt(i18n::tr(self.lang, i18n::MsgKey::DetectedIssuesTitle)).size(15)].spacing(6);
+            let mut err_col = column![self
+                .txt(i18n::tr(self.lang, i18n::MsgKey::DetectedIssuesTitle))
+                .size(15)]
+            .spacing(6);
             for err in &self.errors {
                 err_col = err_col.push(self.txt(format!("• {}", err)).size(13));
             }
@@ -1934,11 +2340,9 @@ impl App {
                     .on_press(Message::RunRepair)
                     .padding([6, 14]),
             );
-            content_col = content_col.push(
-                container(err_col)
-                    .padding(12)
-                    .width(Length::Fill)
-                    .style(|_theme| container::Style {
+            content_col =
+                content_col.push(container(err_col).padding(12).width(Length::Fill).style(
+                    |_theme| container::Style {
                         background: Some(Color::from_rgb(0.30, 0.08, 0.13).into()),
                         border: iced::Border {
                             radius: 10.0.into(),
@@ -1946,8 +2350,8 @@ impl App {
                             color: CHERRY_HOVER,
                         },
                         ..Default::default()
-                    }),
-            );
+                    },
+                ));
         }
 
         let mut body_col = column![].spacing(16);
@@ -1959,16 +2363,19 @@ impl App {
                         container(
                             column![
                                 row![
-                                    self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg27)).size(16),
+                                    self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg27))
+                                        .size(16),
                                     Space::with_width(Length::Fill),
-                                    button(self.txt(i18n::tr(self.lang, i18n::MsgKey::CloseBtn)).size(13))
-                                        .style(cherry_button_style)
-                                        .on_press(Message::ZoomScreenshot(None))
-                                        .padding([6, 14]),
+                                    button(
+                                        self.txt(i18n::tr(self.lang, i18n::MsgKey::CloseBtn))
+                                            .size(13)
+                                    )
+                                    .style(cherry_button_style)
+                                    .on_press(Message::ZoomScreenshot(None))
+                                    .padding([6, 14]),
                                 ]
                                 .align_y(Alignment::Center),
-                                image(image::Handle::from_path(zoom_path))
-                                    .width(Length::Fill),
+                                image(image::Handle::from_path(zoom_path)).width(Length::Fill),
                             ]
                             .spacing(12),
                         )
@@ -1994,31 +2401,40 @@ impl App {
                         self.render_circular_download_ring(96, false)
                     } else if app.installed {
                         row![
-                            button(self.txt(i18n::tr(self.lang, i18n::MsgKey::LaunchAppBtn)).size(14))
-                                .style(cherry_button_style)
-                                .on_press(Message::LaunchApp(prov.clone(), pkg.clone()))
-                                .padding([10, 20]),
-                            button(self.txt(i18n::tr(self.lang, i18n::MsgKey::RemoveCleanBtn)).size(14))
-                                .style(subtle_button_style)
-                                .on_press_maybe(if is_busy {
-                                    None
-                                } else {
-                                    Some(Message::RemoveApp(prov.clone(), pkg.clone()))
-                                })
-                                .padding([10, 18]),
+                            button(
+                                self.txt(i18n::tr(self.lang, i18n::MsgKey::LaunchAppBtn))
+                                    .size(14)
+                            )
+                            .style(cherry_button_style)
+                            .on_press(Message::LaunchApp(prov.clone(), pkg.clone()))
+                            .padding([10, 20]),
+                            button(
+                                self.txt(i18n::tr(self.lang, i18n::MsgKey::RemoveCleanBtn))
+                                    .size(14)
+                            )
+                            .style(subtle_button_style)
+                            .on_press_maybe(if is_busy {
+                                None
+                            } else {
+                                Some(Message::RemoveApp(prov.clone(), pkg.clone()))
+                            })
+                            .padding([10, 18]),
                         ]
                         .spacing(10)
                         .into()
                     } else {
-                        button(self.txt(i18n::tr(self.lang, i18n::MsgKey::InstallPackage)).size(14))
-                            .style(cherry_button_style)
-                            .on_press_maybe(if is_busy {
-                                None
-                            } else {
-                                Some(Message::InstallApp(prov.clone(), pkg.clone()))
-                            })
-                            .padding([10, 26])
-                            .into()
+                        button(
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::InstallPackage))
+                                .size(14),
+                        )
+                        .style(cherry_button_style)
+                        .on_press_maybe(if is_busy {
+                            None
+                        } else {
+                            Some(Message::InstallApp(prov.clone(), pkg.clone()))
+                        })
+                        .padding([10, 26])
+                        .into()
                     };
 
                     let badge_text = if app.is_verified {
@@ -2029,18 +2445,21 @@ impl App {
                         i18n::tr(self.lang, i18n::MsgKey::AutoMsg29)
                     };
 
-                    let mut source_row = row![
-                        self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg30))
-                            .size(13)
-                            .color(Color::from_rgb(0.75, 0.70, 0.72)),
-                    ]
+                    let mut source_row = row![self
+                        .txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg30))
+                        .size(13)
+                        .color(Color::from_rgb(0.75, 0.70, 0.72)),]
                     .spacing(8)
                     .align_y(Alignment::Center);
 
                     for alt in &app.alternatives {
                         let is_selected = alt.provider_name == app.provider_name;
                         let label = if alt.installed {
-                            i18n::tr_fmt(self.lang, i18n::MsgKey::ProviderInstalledFmt, &[&alt.provider_name])
+                            i18n::tr_fmt(
+                                self.lang,
+                                i18n::MsgKey::ProviderInstalledFmt,
+                                &[&alt.provider_name],
+                            )
                         } else {
                             alt.provider_name.clone()
                         };
@@ -2083,12 +2502,20 @@ impl App {
                                         .color(Color::from_rgb(0.45, 0.78, 0.95)),
                                 ]
                                 .align_y(Alignment::Center),
-                                self.txt(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg31, &[&(app.developer).to_string(), &(app.version).to_string()]))
-                                    .size(13)
-                                    .color(Color::from_rgb(0.85, 0.42, 0.55)),
-                                self.txt(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg32, &[&(app.pkg_name).to_string(), &(license_info).to_string()]))
-                                    .size(12)
-                                    .color(Color::from_rgb(0.65, 0.60, 0.63)),
+                                self.txt(i18n::tr_fmt(
+                                    self.lang,
+                                    i18n::MsgKey::AutoMsg31,
+                                    &[&(app.developer).to_string(), &(app.version).to_string()]
+                                ))
+                                .size(13)
+                                .color(Color::from_rgb(0.85, 0.42, 0.55)),
+                                self.txt(i18n::tr_fmt(
+                                    self.lang,
+                                    i18n::MsgKey::AutoMsg32,
+                                    &[&(app.pkg_name).to_string(), &(license_info).to_string()]
+                                ))
+                                .size(12)
+                                .color(Color::from_rgb(0.65, 0.60, 0.63)),
                             ]
                             .spacing(4)
                             .width(Length::Fill),
@@ -2120,7 +2547,10 @@ impl App {
                             }
                             detail_col = detail_col
                                 .push(horizontal_rule(1))
-                                .push(self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg33)).size(15))
+                                .push(
+                                    self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg33))
+                                        .size(15),
+                                )
                                 .push(shots_row);
                         }
                     } else if self.is_loading_detail {
@@ -2133,28 +2563,30 @@ impl App {
 
                     detail_col = detail_col
                         .push(horizontal_rule(1))
-                        .push(self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg35)).size(16))
+                        .push(
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg35))
+                                .size(16),
+                        )
                         .push(
                             self.txt(full_desc)
                                 .size(14)
                                 .color(Color::from_rgb(0.84, 0.80, 0.82)),
                         );
 
-                    body_col = body_col.push(
-                        row![
-                            button(self.txt(i18n::tr(self.lang, i18n::MsgKey::BackBtn)).size(13))
-                                .style(subtle_button_style)
-                                .on_press(Message::SelectPage(back_page))
-                                .padding([8, 14]),
-                            Space::with_width(Length::Fill),
-                        ],
-                    );
+                    body_col = body_col.push(row![
+                        button(
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::BackBtn))
+                                .size(13)
+                        )
+                        .style(subtle_button_style)
+                        .on_press(Message::SelectPage(back_page))
+                        .padding([8, 14]),
+                        Space::with_width(Length::Fill),
+                    ]);
 
-                    body_col = body_col.push(
-                        container(detail_col)
-                            .padding(24)
-                            .width(Length::Fill)
-                            .style(|_theme| container::Style {
+                    body_col =
+                        body_col.push(container(detail_col).padding(24).width(Length::Fill).style(
+                            |_theme| container::Style {
                                 background: Some(CARD_BG.into()),
                                 border: iced::Border {
                                     radius: 14.0.into(),
@@ -2162,8 +2594,8 @@ impl App {
                                     color: CARD_BORDER,
                                 },
                                 ..Default::default()
-                            }),
-                    );
+                            },
+                        ));
                 }
             }
             Page::Discover(cat) => {
@@ -2182,7 +2614,12 @@ impl App {
                 };
 
                 let banner_title_col = column![
-                    self.txt(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg42, &[&(cat).to_string()])).size(24),
+                    self.txt(i18n::tr_fmt(
+                        self.lang,
+                        i18n::MsgKey::AutoMsg42,
+                        &[&(cat).to_string()]
+                    ))
+                    .size(24),
                     self.txt(subtitle)
                         .size(14)
                         .color(Color::from_rgb(0.92, 0.82, 0.85)),
@@ -2190,39 +2627,57 @@ impl App {
                 .spacing(6)
                 .width(Length::Fill);
 
-                let banner_refresh_btn = button(container(self.txt(i18n::tr(self.lang, i18n::MsgKey::RefreshListBtn)).size(13)).center_x(Length::Fill))
+                let banner_refresh_btn = button(
+                    container(
+                        self.txt(i18n::tr(self.lang, i18n::MsgKey::RefreshListBtn))
+                            .size(13),
+                    )
+                    .center_x(Length::Fill),
+                )
                 .style(subtle_button_style)
                 .on_press(Message::SelectPage(Page::Discover(cat.clone())))
                 .width(135)
                 .padding([10, 12]);
 
                 let banner_row = if self.lang == i18n::Lang::Ar {
-                    row![banner_refresh_btn, Space::with_width(Length::Fill), banner_title_col]
+                    row![
+                        banner_refresh_btn,
+                        Space::with_width(Length::Fill),
+                        banner_title_col
+                    ]
                 } else {
-                    row![banner_title_col, Space::with_width(Length::Fill), banner_refresh_btn]
+                    row![
+                        banner_title_col,
+                        Space::with_width(Length::Fill),
+                        banner_refresh_btn
+                    ]
                 }
                 .align_y(Alignment::Center);
 
-                let hero_banner = container(banner_row)
-                .padding(24)
-                .width(Length::Fill)
-                .style(|_theme| container::Style {
-                    background: Some(Color::from_rgb(0.36, 0.07, 0.16).into()),
-                    border: iced::Border {
-                        radius: 14.0.into(),
-                        width: 1.0,
-                        color: CHERRY_HOVER,
-                    },
-                    ..Default::default()
-                });
+                let hero_banner =
+                    container(banner_row)
+                        .padding(24)
+                        .width(Length::Fill)
+                        .style(|_theme| container::Style {
+                            background: Some(Color::from_rgb(0.36, 0.07, 0.16).into()),
+                            border: iced::Border {
+                                radius: 14.0.into(),
+                                width: 1.0,
+                                color: CHERRY_HOVER,
+                            },
+                            ..Default::default()
+                        });
 
                 body_col = body_col.push(hero_banner);
 
                 if self.is_loading_featured {
                     body_col = body_col.push(
-                        container(self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg43)).size(15))
-                            .padding(30)
-                            .center_x(Length::Fill),
+                        container(
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg43))
+                                .size(15),
+                        )
+                        .padding(30)
+                        .center_x(Length::Fill),
                     );
                 } else {
                     body_col = body_col.push(self.render_app_grid(&self.featured_apps, is_busy));
@@ -2231,26 +2686,37 @@ impl App {
             Page::InstalledApps => {
                 body_col = body_col.push(
                     row![
-                        self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg44)).size(22),
+                        self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg44))
+                            .size(22),
                         Space::with_width(Length::Fill),
-                        self.txt(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg45, &[&(self.installed_apps.len()).to_string()]))
-                            .size(13)
-                            .color(Color::from_rgb(0.75, 0.70, 0.72)),
+                        self.txt(i18n::tr_fmt(
+                            self.lang,
+                            i18n::MsgKey::AutoMsg45,
+                            &[&(self.installed_apps.len()).to_string()]
+                        ))
+                        .size(13)
+                        .color(Color::from_rgb(0.75, 0.70, 0.72)),
                     ]
                     .align_y(Alignment::Center),
                 );
 
                 if self.is_loading_installed {
                     body_col = body_col.push(
-                        container(self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg46)).size(15))
-                            .padding(30)
-                            .center_x(Length::Fill),
+                        container(
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg46))
+                                .size(15),
+                        )
+                        .padding(30)
+                        .center_x(Length::Fill),
                     );
                 } else if self.installed_apps.is_empty() {
                     body_col = body_col.push(
-                        container(self.txt(i18n::tr(self.lang, i18n::MsgKey::NoInstalledApps)).size(15))
-                            .padding(30)
-                            .center_x(Length::Fill),
+                        container(
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::NoInstalledApps))
+                                .size(15),
+                        )
+                        .padding(30)
+                        .center_x(Length::Fill),
                     );
                 } else {
                     body_col = body_col.push(self.render_app_grid(&self.installed_apps, is_busy));
@@ -2258,19 +2724,30 @@ impl App {
             }
             Page::SearchResults => {
                 body_col = body_col.push(
-                    self.txt(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg47, &[&(self.search_query).to_string()])).size(20),
+                    self.txt(i18n::tr_fmt(
+                        self.lang,
+                        i18n::MsgKey::AutoMsg47,
+                        &[&(self.search_query).to_string()],
+                    ))
+                    .size(20),
                 );
                 if self.is_searching_apps {
                     body_col = body_col.push(
-                        container(self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg48)).size(15))
-                            .padding(30)
-                            .center_x(Length::Fill),
+                        container(
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg48))
+                                .size(15),
+                        )
+                        .padding(30)
+                        .center_x(Length::Fill),
                     );
                 } else if self.search_results.is_empty() {
                     body_col = body_col.push(
-                        container(self.txt(i18n::tr(self.lang, i18n::MsgKey::NoSearchMatches)).size(15))
-                            .padding(30)
-                            .center_x(Length::Fill),
+                        container(
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::NoSearchMatches))
+                                .size(15),
+                        )
+                        .padding(30)
+                        .center_x(Length::Fill),
                     );
                 } else {
                     body_col = body_col.push(self.render_app_grid(&self.search_results, is_busy));
@@ -2279,9 +2756,17 @@ impl App {
             Page::Updates => {
                 body_col = body_col.push(
                     row![
-                        self.txt(i18n::tr(self.lang, i18n::MsgKey::UpdatesTitle)).size(20),
+                        self.txt(i18n::tr(self.lang, i18n::MsgKey::UpdatesTitle))
+                            .size(20),
                         Space::with_width(Length::Fill),
-                        self.txt(i18n::tr_fmt(self.lang, i18n::MsgKey::PendingCriticalCount, &[&(self.items.len()).to_string(), &(critical_count).to_string()]))
+                        self.txt(i18n::tr_fmt(
+                            self.lang,
+                            i18n::MsgKey::PendingCriticalCount,
+                            &[
+                                &(self.items.len()).to_string(),
+                                &(critical_count).to_string()
+                            ]
+                        ))
                         .size(13)
                         .color(Color::from_rgb(0.75, 0.70, 0.72)),
                     ]
@@ -2301,10 +2786,12 @@ impl App {
                 } else {
                     for (idx, item) in self.items.iter().enumerate() {
                         let risk_badge = match item.risk {
-                            RiskLevel::CriticalFirmware => self.ltxt(" [BIOS/FIRMWARE] ")
+                            RiskLevel::CriticalFirmware => self
+                                .ltxt(" [BIOS/FIRMWARE] ")
                                 .size(12)
                                 .color(Color::from_rgb(1.0, 0.42, 0.50)),
-                            RiskLevel::RequiresReboot => self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg49))
+                            RiskLevel::RequiresReboot => self
+                                .txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg49))
                                 .size(12)
                                 .color(Color::from_rgb(1.0, 0.65, 0.30)),
                             RiskLevel::Normal => self.txt("").size(12),
@@ -2320,22 +2807,28 @@ impl App {
 
                         let notes_btn: Element<'_, Message> =
                             if item.provider_name == "APT" || item.provider_name == "Flatpak" {
-                                button(self.txt(i18n::tr(self.lang, i18n::MsgKey::NotesBtn)).size(12))
-                                    .style(subtle_button_style)
-                                    .on_press(Message::FetchChangelog(idx))
-                                    .padding([5, 12])
-                                    .into()
+                                button(
+                                    self.txt(i18n::tr(self.lang, i18n::MsgKey::NotesBtn))
+                                        .size(12),
+                                )
+                                .style(subtle_button_style)
+                                .on_press(Message::FetchChangelog(idx))
+                                .padding([5, 12])
+                                .into()
                             } else {
                                 Space::with_width(0).into()
                             };
 
                         let hold_btn: Element<'_, Message> =
                             if item.provider_name == "APT" || item.provider_name == "Flatpak" {
-                                button(self.txt(i18n::tr(self.lang, i18n::MsgKey::LockBtn)).size(12))
-                                    .style(subtle_button_style)
-                                    .on_press(Message::HoldItem(idx))
-                                    .padding([5, 12])
-                                    .into()
+                                button(
+                                    self.txt(i18n::tr(self.lang, i18n::MsgKey::LockBtn))
+                                        .size(12),
+                                )
+                                .style(subtle_button_style)
+                                .on_press(Message::HoldItem(idx))
+                                .padding([5, 12])
+                                .into()
                             } else {
                                 Space::with_width(0).into()
                             };
@@ -2345,11 +2838,14 @@ impl App {
                                 .on_toggle(move |c| Message::ToggleItem(idx, c)),
                             column![
                                 row![
-                                    self.txt(if item.name == "Donanım / BIOS Firmware Güncellemesi" {
-                                        i18n::tr(self.lang, i18n::MsgKey::FirmwareUpdateDesc)
-                                    } else {
-                                        item.name.as_str()
-                                    }).size(15),
+                                    self.txt(
+                                        if item.name == "Donanım / BIOS Firmware Güncellemesi" {
+                                            i18n::tr(self.lang, i18n::MsgKey::FirmwareUpdateDesc)
+                                        } else {
+                                            item.name.as_str()
+                                        }
+                                    )
+                                    .size(15),
                                     risk_badge,
                                     running_badge,
                                 ]
@@ -2357,12 +2853,16 @@ impl App {
                                 self.txt(format!(
                                     "{}  |  {}  →  {}",
                                     item.provider_name,
-                                    if item.current_version == "Kurulu" || item.current_version == "Installed" {
+                                    if item.current_version == "Kurulu"
+                                        || item.current_version == "Installed"
+                                    {
                                         i18n::tr(self.lang, i18n::MsgKey::InstalledWord)
                                     } else {
                                         item.current_version.as_str()
                                     },
-                                    if item.new_version == "Yeni Sürüm" || item.new_version == "New Version" {
+                                    if item.new_version == "Yeni Sürüm"
+                                        || item.new_version == "New Version"
+                                    {
                                         i18n::tr(self.lang, i18n::MsgKey::NewVersionWord)
                                     } else {
                                         item.new_version.as_str()
@@ -2396,8 +2896,216 @@ impl App {
                     }
                 }
             }
+            Page::GithubApps => {
+                body_col = body_col.push(
+                    self.txt(i18n::tr(self.lang, i18n::MsgKey::GithubAppsTitle))
+                        .size(22),
+                );
+                body_col = body_col.push(
+                    self.txt(i18n::tr(self.lang, i18n::MsgKey::GithubAppsIntro))
+                        .size(13)
+                        .color(Color::from_rgb(0.75, 0.70, 0.72)),
+                );
+                body_col = body_col.push(
+                    self.txt(i18n::tr(self.lang, i18n::MsgKey::GithubAppsScope))
+                        .size(12)
+                        .color(Color::from_rgb(0.72, 0.68, 0.70)),
+                );
+
+                let repo_and_version = row![
+                    text_input("owner/repo", &self.github_repository_input)
+                        .on_input(Message::GithubRepositoryChanged)
+                        .padding(9)
+                        .width(Length::FillPortion(2)),
+                    text_input(
+                        i18n::tr(self.lang, i18n::MsgKey::GithubAppVersionPlaceholder),
+                        &self.github_version_input,
+                    )
+                    .on_input(Message::GithubVersionChanged)
+                    .padding(9)
+                    .width(Length::FillPortion(1)),
+                ]
+                .spacing(8);
+                body_col = body_col.push(repo_and_version);
+
+                let selected_path = row![
+                    text_input(
+                        i18n::tr(self.lang, i18n::MsgKey::GithubAppPathPlaceholder),
+                        &self.github_path_input,
+                    )
+                    .on_input(Message::GithubPathChanged)
+                    .padding(9)
+                    .width(Length::Fill),
+                    button(
+                        self.txt(i18n::tr(self.lang, i18n::MsgKey::GithubAppChooseFile))
+                            .size(12)
+                    )
+                    .style(subtle_button_style)
+                    .on_press(Message::PickGithubAppFile)
+                    .padding([8, 12]),
+                ]
+                .spacing(8);
+                body_col = body_col.push(selected_path);
+                body_col = body_col.push(
+                    text_input(
+                        i18n::tr(self.lang, i18n::MsgKey::GithubAppAssetPlaceholder),
+                        &self.github_asset_input,
+                    )
+                    .on_input(Message::GithubAssetChanged)
+                    .padding(9)
+                    .width(Length::Fill),
+                );
+                body_col = body_col.push(
+                    self.txt(i18n::tr(self.lang, i18n::MsgKey::GithubAppAssetHint))
+                        .size(11)
+                        .color(Color::from_rgb(0.68, 0.64, 0.67)),
+                );
+
+                let add_controls = row![
+                    button(
+                        self.txt(i18n::tr(self.lang, i18n::MsgKey::GithubAppTrack))
+                            .size(13)
+                    )
+                    .style(cherry_button_style)
+                    .on_press(Message::AddGithubApp)
+                    .padding([8, 14]),
+                    Space::with_width(Length::Fill),
+                    button(
+                        self.txt(if self.is_checking_github_apps {
+                            i18n::tr(self.lang, i18n::MsgKey::GithubAppChecking)
+                        } else {
+                            i18n::tr(self.lang, i18n::MsgKey::GithubAppCheck)
+                        })
+                        .size(12),
+                    )
+                    .style(subtle_button_style)
+                    .on_press_maybe(if self.is_checking_github_apps {
+                        None
+                    } else {
+                        Some(Message::SelectPage(Page::GithubApps))
+                    })
+                    .padding([8, 14]),
+                ]
+                .align_y(Alignment::Center);
+                body_col = body_col.push(add_controls);
+
+                if let Some(error) = &self.github_apps_error {
+                    body_col = body_col.push(
+                        self.txt(error)
+                            .size(12)
+                            .color(Color::from_rgb(1.0, 0.42, 0.50)),
+                    );
+                }
+
+                if self.github_apps.is_empty() {
+                    body_col = body_col.push(
+                        container(
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::GithubAppEmpty))
+                                .size(14)
+                                .color(Color::from_rgb(0.75, 0.70, 0.72)),
+                        )
+                        .padding(24)
+                        .center_x(Length::Fill),
+                    );
+                } else {
+                    for app in &self.github_apps {
+                        let repository = app.repository.clone();
+                        let path = app.path.clone();
+                        let has_update = self.github_app_updates.iter().any(|update| {
+                            update.app.repository == app.repository && update.app.path == app.path
+                        });
+                        let update_button = if has_update {
+                            button(
+                                self.txt(i18n::tr(self.lang, i18n::MsgKey::GithubAppUpdate))
+                                    .size(12),
+                            )
+                            .style(cherry_button_style)
+                            .on_press_maybe(if is_busy {
+                                None
+                            } else {
+                                Some(Message::UpdateGithubApp(repository.clone(), path.clone()))
+                            })
+                            .padding([6, 12])
+                        } else {
+                            button(
+                                self.txt(i18n::tr(self.lang, i18n::MsgKey::GithubAppUpToDate))
+                                    .size(12),
+                            )
+                            .style(subtle_button_style)
+                            .on_press_maybe(None)
+                            .padding([6, 12])
+                        };
+                        let remove_button = button(
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::GithubAppRemove))
+                                .size(12),
+                        )
+                        .style(subtle_button_style)
+                        .on_press_maybe(if is_busy {
+                            None
+                        } else {
+                            Some(Message::RemoveGithubApp(repository, path))
+                        })
+                        .padding([6, 10]);
+                        let version_text = self
+                            .github_app_updates
+                            .iter()
+                            .find(|update| {
+                                update.app.repository == app.repository
+                                    && update.app.path == app.path
+                            })
+                            .map(|update| {
+                                i18n::tr_fmt(
+                                    self.lang,
+                                    i18n::MsgKey::GithubAppVersionChangeFmt,
+                                    &[&app.current_version, &update.latest_version],
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                i18n::tr_fmt(
+                                    self.lang,
+                                    i18n::MsgKey::GithubAppCurrentFmt,
+                                    &[&app.current_version],
+                                )
+                            });
+                        let row_item = row![
+                            column![
+                                self.txt(&app.repository).size(14),
+                                self.txt(&app.path)
+                                    .size(11)
+                                    .color(Color::from_rgb(0.70, 0.65, 0.68)),
+                                self.txt(version_text)
+                                    .size(11)
+                                    .color(Color::from_rgb(0.75, 0.70, 0.72)),
+                            ]
+                            .spacing(3)
+                            .width(Length::Fill),
+                            update_button,
+                            remove_button,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center);
+                        body_col = body_col.push(
+                            container(row_item)
+                                .padding(12)
+                                .width(Length::Fill)
+                                .style(|_theme| container::Style {
+                                    background: Some(CARD_BG.into()),
+                                    border: iced::Border {
+                                        radius: 10.0.into(),
+                                        width: 1.0,
+                                        color: CARD_BORDER,
+                                    },
+                                    ..Default::default()
+                                }),
+                        );
+                    }
+                }
+            }
             Page::HeldPackages => {
-                body_col = body_col.push(self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg51)).size(20));
+                body_col = body_col.push(
+                    self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg51))
+                        .size(20),
+                );
                 if self.held_items.is_empty() {
                     body_col = body_col.push(
                         container(
@@ -2415,16 +3123,23 @@ impl App {
                         let row_item = row![
                             column![
                                 self.ltxt(pkg_name).size(15),
-                                self.txt(i18n::tr_fmt(self.lang, i18n::MsgKey::AutoMsg53, &[&(prov).to_string()]))
-                                    .size(12)
-                                    .color(Color::from_rgb(0.70, 0.65, 0.68)),
+                                self.txt(i18n::tr_fmt(
+                                    self.lang,
+                                    i18n::MsgKey::AutoMsg53,
+                                    &[&(prov).to_string()]
+                                ))
+                                .size(12)
+                                .color(Color::from_rgb(0.70, 0.65, 0.68)),
                             ]
                             .spacing(2),
                             Space::with_width(Length::Fill),
-                            button(self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg54)).size(12))
-                                .style(cherry_button_style)
-                                .on_press(Message::UnholdItem(p, n))
-                                .padding([6, 14]),
+                            button(
+                                self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg54))
+                                    .size(12)
+                            )
+                            .style(cherry_button_style)
+                            .on_press(Message::UnholdItem(p, n))
+                            .padding([6, 14]),
                         ]
                         .align_y(Alignment::Center);
 
@@ -2446,23 +3161,25 @@ impl App {
                 }
             }
             Page::Maintenance => {
-                body_col = body_col.push(self.txt(i18n::tr(self.lang, i18n::MsgKey::MaintenanceTitle)).size(20));
+                body_col = body_col.push(
+                    self.txt(i18n::tr(self.lang, i18n::MsgKey::MaintenanceTitle))
+                        .size(20),
+                );
 
                 let maint_cards = row![
                     container(
                         column![
-                            self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg55)).size(16),
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg55))
+                                .size(16),
                             self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg56))
                                 .size(13)
                                 .color(Color::from_rgb(0.72, 0.68, 0.70)),
                             Space::with_height(Length::Fill),
                             button(self.txt(if self.is_syncing {
-                                    i18n::tr(self.lang, i18n::MsgKey::AutoMsg57)
-                                } else {
-                                    i18n::tr(self.lang, i18n::MsgKey::RefreshingRepos)
-                                })
-                                ,
-                            )
+                                i18n::tr(self.lang, i18n::MsgKey::AutoMsg57)
+                            } else {
+                                i18n::tr(self.lang, i18n::MsgKey::RefreshingRepos)
+                            }),)
                             .style(cherry_button_style)
                             .on_press_maybe(if self.is_syncing || is_busy {
                                 None
@@ -2487,7 +3204,8 @@ impl App {
                     }),
                     container(
                         column![
-                            self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg58)).size(16),
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg58))
+                                .size(16),
                             self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg59))
                                 .size(13)
                                 .color(Color::from_rgb(0.72, 0.68, 0.70)),
@@ -2517,18 +3235,17 @@ impl App {
                     }),
                     container(
                         column![
-                            self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg61)).size(16),
+                            self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg61))
+                                .size(16),
                             self.txt(i18n::tr(self.lang, i18n::MsgKey::AutoMsg62))
                                 .size(13)
                                 .color(Color::from_rgb(0.72, 0.68, 0.70)),
                             Space::with_height(Length::Fill),
                             button(self.txt(if self.timer_enabled {
-                                    i18n::tr(self.lang, i18n::MsgKey::AutoMsg63)
-                                } else {
-                                    i18n::tr(self.lang, i18n::MsgKey::AutoMsg64)
-                                })
-                                ,
-                            )
+                                i18n::tr(self.lang, i18n::MsgKey::AutoMsg63)
+                            } else {
+                                i18n::tr(self.lang, i18n::MsgKey::AutoMsg64)
+                            }),)
                             .style(if self.timer_enabled {
                                 cherry_button_style
                             } else {
@@ -2557,7 +3274,10 @@ impl App {
                 body_col = body_col.push(maint_cards);
             }
             &Page::Managers => {
-                body_col = body_col.push(self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersTitle)).size(24));
+                body_col = body_col.push(
+                    self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersTitle))
+                        .size(24),
+                );
                 body_col = body_col.push(
                     self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersSubtitle))
                         .size(14),
@@ -2567,18 +3287,15 @@ impl App {
                 let mut mgr_list = column![].spacing(8);
                 for m in &self.managers_cache {
                     let status_txt = if m.available {
-                        i18n::tr(self.lang, i18n::MsgKey::ManagersInstalledFmt).replacen("{}", &m.installed_count.to_string(), 1).replacen("{}", &m.path, 1)
+                        i18n::tr(self.lang, i18n::MsgKey::ManagersInstalledFmt)
+                            .replacen("{}", &m.installed_count.to_string(), 1)
+                            .replacen("{}", &m.path, 1)
                     } else {
                         i18n::tr(self.lang, i18n::MsgKey::ManagersNotInstalled).to_string()
                     };
                     let is_core_pm = matches!(
                         m.name.as_str(),
-                        "APT / dpkg"
-                            | "Pacman"
-                            | "DNF / RPM"
-                            | "Zypper"
-                            | "rpm-ostree"
-                            | "NixOS"
+                        "APT / dpkg" | "Pacman" | "DNF / RPM" | "Zypper" | "rpm-ostree" | "NixOS"
                     );
                     let action_el: Element<'_, Message> = if is_core_pm {
                         self.txt("🔒 Sistem").size(11).into()
@@ -2645,15 +3362,29 @@ impl App {
                     mgr_list = mgr_list.push(card);
                 }
 
-                body_col = body_col.push(self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersSectionPkgs)).size(16));
+                body_col = body_col.push(
+                    self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersSectionPkgs))
+                        .size(16),
+                );
                 body_col = body_col.push(mgr_list);
 
-                body_col = body_col.push(self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersSectionStores)).size(16));
+                body_col = body_col.push(
+                    self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersSectionStores))
+                        .size(16),
+                );
                 body_col = body_col.push(
                     container(
                         column![
-                            self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersAppImageStoreFmt).replacen("{}", &self.appimage_store_count.to_string(), 1)).size(13),
-                            self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersTarballStoreFmt).replacen("{}", &self.tarball_store_count.to_string(), 1)).size(13),
+                            self.txt(
+                                i18n::tr(self.lang, i18n::MsgKey::ManagersAppImageStoreFmt)
+                                    .replacen("{}", &self.appimage_store_count.to_string(), 1)
+                            )
+                            .size(13),
+                            self.txt(
+                                i18n::tr(self.lang, i18n::MsgKey::ManagersTarballStoreFmt)
+                                    .replacen("{}", &self.tarball_store_count.to_string(), 1)
+                            )
+                            .size(13),
                         ]
                         .spacing(6),
                     )
@@ -2672,14 +3403,15 @@ impl App {
 
                 let mut counts_col = column![].spacing(6);
                 for m in &self.managers_cache {
-                    counts_col = counts_col.push(
-                        row![
-                            self.txt(&m.name).size(13).width(Length::Fill),
-                            self.txt(format!("{}", m.installed_count)).size(13),
-                        ],
-                    );
+                    counts_col = counts_col.push(row![
+                        self.txt(&m.name).size(13).width(Length::Fill),
+                        self.txt(format!("{}", m.installed_count)).size(13),
+                    ]);
                 }
-                body_col = body_col.push(self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersSectionInstalled)).size(16));
+                body_col = body_col.push(
+                    self.txt(i18n::tr(self.lang, i18n::MsgKey::ManagersSectionInstalled))
+                        .size(16),
+                );
                 body_col = body_col.push(
                     container(counts_col)
                         .padding([12, 16])
@@ -2720,7 +3452,8 @@ impl App {
         if self.current_page == Page::Updates || is_busy {
             let all_selected = !self.items.is_empty() && selected_count == self.items.len();
             let mut footer = row![
-                checkbox(i18n::tr(self.lang, i18n::MsgKey::AutoMsg65), all_selected).on_toggle(Message::ToggleSelectAll),
+                checkbox(i18n::tr(self.lang, i18n::MsgKey::AutoMsg65), all_selected)
+                    .on_toggle(Message::ToggleSelectAll),
                 Space::with_width(Length::Fill),
             ]
             .spacing(16)
@@ -2728,8 +3461,11 @@ impl App {
 
             if self.has_timeshift {
                 footer = footer.push(
-                    checkbox(i18n::tr(self.lang, i18n::MsgKey::AutoMsg66), self.take_snapshot)
-                        .on_toggle(Message::ToggleSnapshot),
+                    checkbox(
+                        i18n::tr(self.lang, i18n::MsgKey::AutoMsg66),
+                        self.take_snapshot,
+                    )
+                    .on_toggle(Message::ToggleSnapshot),
                 );
             }
 
@@ -2744,12 +3480,10 @@ impl App {
 
             footer = footer.push(
                 button(self.txt(if is_busy {
-                        i18n::tr(self.lang, i18n::MsgKey::AutoMsg68)
-                    } else {
-                        i18n::tr(self.lang, i18n::MsgKey::AutoMsg69)
-                    })
-                    ,
-                )
+                    i18n::tr(self.lang, i18n::MsgKey::AutoMsg68)
+                } else {
+                    i18n::tr(self.lang, i18n::MsgKey::AutoMsg69)
+                }))
                 .style(cherry_button_style)
                 .on_press_maybe(if selected_count == 0 || is_busy {
                     None
@@ -2773,10 +3507,7 @@ impl App {
             row![sidebar, vertical_rule(1), main_area]
         };
 
-        root_row
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        root_row.width(Length::Fill).height(Length::Fill).into()
     }
 }
 
@@ -2814,10 +3545,22 @@ async fn execute_live_job(
                 .await
                 .map(|_| ())
         }
+        JobKind::GithubAppUpdate { repository, path } => {
+            let message = update_github_app(&job.root, &repository, &path).await?;
+            let _ = log_tx.send(message).await;
+            Ok(())
+        }
         JobKind::Updates {
             items,
             take_snapshot,
         } => {
+            if items.iter().any(|item| item.id == "github:cherrypit") {
+                let _ = log_tx
+                    .send("CherryPit güncellemesi indiriliyor ve doğrulanıyor...".into())
+                    .await;
+                let message = update_cherrypit(&job.root).await?;
+                let _ = log_tx.send(message).await;
+            }
             let providers = detect_providers().await;
             let mut root_cmds: Vec<PrivilegedCommand> = Vec::new();
 
@@ -2884,9 +3627,14 @@ async fn execute_live_job(
                         .filter(|i| i.provider_name == prov.name())
                         .cloned()
                         .collect();
-                    if !matching.is_empty() && prov.privileged_update_commands(&matching).is_none() {
+                    if !matching.is_empty() && prov.privileged_update_commands(&matching).is_none()
+                    {
                         let _ = log_tx
-                            .send(i18n::tr_fmt(i18n::Lang::load_saved_or_system(), i18n::MsgKey::AutoMsg72, &[prov.name()]))
+                            .send(i18n::tr_fmt(
+                                i18n::Lang::load_saved_or_system(),
+                                i18n::MsgKey::AutoMsg72,
+                                &[prov.name()],
+                            ))
                             .await;
                         if let Err(error) = prov.apply_updates(&matching, prog_tx.clone()).await {
                             apply_error = Some(error.to_string());
@@ -2929,6 +3677,11 @@ async fn scan_all_sources() -> (
             Err(e) => errors.push(format!("{}: {}", prov.name(), e)),
         }
     }
+    match check_cherrypit_update().await {
+        Ok(Some(item)) => all_items.push(item),
+        Ok(None) => {}
+        Err(error) => errors.push(format!("CherryPit (GitHub): {error}")),
+    }
 
     let held = list_held_packages().await;
 
@@ -2956,7 +3709,14 @@ async fn scan_all_sources() -> (
         RiskLevel::Normal => 2,
     });
 
-    (all_items, held, provider_names, errors, has_ts, timer_active)
+    (
+        all_items,
+        held,
+        provider_names,
+        errors,
+        has_ts,
+        timer_active,
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -2970,16 +3730,56 @@ struct ManagerInfo {
 
 async fn collect_managers_overview() -> (Vec<ManagerInfo>, usize, usize) {
     let specs: &[(&str, i18n::MsgKey, &[&str], &[&str])] = &[
-        ("APT / dpkg", i18n::MsgKey::MgrDescApt, &["dpkg-query", "apt"], &["-W", "-f=x\n"]),
+        (
+            "APT / dpkg",
+            i18n::MsgKey::MgrDescApt,
+            &["dpkg-query", "apt"],
+            &["-W", "-f=x\n"],
+        ),
         ("Pacman", i18n::MsgKey::MgrDescPacman, &["pacman"], &["-Qq"]),
-        ("DNF / RPM", i18n::MsgKey::MgrDescDnf, &["rpm", "dnf"], &["-qa"]),
-        ("Zypper", i18n::MsgKey::MgrDescZypper, &["zypper"], &["se", "--installed-only", "-t", "package"]),
-        ("rpm-ostree", i18n::MsgKey::MgrDescRpmOstree, &["rpm-ostree"], &["status"]),
-        ("NixOS", i18n::MsgKey::MgrDescNixOS, &["nixos-rebuild"], &["list-generations"]),
-        ("Flatpak", i18n::MsgKey::MgrDescFlatpak, &["flatpak"], &["list", "--app", "--columns=application"]),
+        (
+            "DNF / RPM",
+            i18n::MsgKey::MgrDescDnf,
+            &["rpm", "dnf"],
+            &["-qa"],
+        ),
+        (
+            "Zypper",
+            i18n::MsgKey::MgrDescZypper,
+            &["zypper"],
+            &["se", "--installed-only", "-t", "package"],
+        ),
+        (
+            "rpm-ostree",
+            i18n::MsgKey::MgrDescRpmOstree,
+            &["rpm-ostree"],
+            &["status"],
+        ),
+        (
+            "NixOS",
+            i18n::MsgKey::MgrDescNixOS,
+            &["nixos-rebuild"],
+            &["list-generations"],
+        ),
+        (
+            "Flatpak",
+            i18n::MsgKey::MgrDescFlatpak,
+            &["flatpak"],
+            &["list", "--app", "--columns=application"],
+        ),
         ("Snap", i18n::MsgKey::MgrDescSnap, &["snap"], &["list"]),
-        ("Homebrew", i18n::MsgKey::MgrDescHomebrew, &["brew"], &["list", "--formula"]),
-        ("fwupd", i18n::MsgKey::MgrDescFwupd, &["fwupdmgr"], &["get-devices"]),
+        (
+            "Homebrew",
+            i18n::MsgKey::MgrDescHomebrew,
+            &["brew"],
+            &["list", "--formula"],
+        ),
+        (
+            "fwupd",
+            i18n::MsgKey::MgrDescFwupd,
+            &["fwupdmgr"],
+            &["get-devices"],
+        ),
     ];
 
     let mut managers = Vec::new();
@@ -3005,7 +3805,11 @@ async fn collect_managers_overview() -> (Vec<ManagerInfo>, usize, usize) {
                 .map(|o| {
                     let txt = String::from_utf8_lossy(&o.stdout);
                     let lines = txt.lines().filter(|l| !l.trim().is_empty()).count();
-                    if *name == "Snap" && lines > 0 { lines - 1 } else { lines }
+                    if *name == "Snap" && lines > 0 {
+                        lines - 1
+                    } else {
+                        lines
+                    }
                 })
                 .unwrap_or(0);
             managers.push(ManagerInfo {
@@ -3035,7 +3839,11 @@ async fn collect_managers_overview() -> (Vec<ManagerInfo>, usize, usize) {
             .unwrap_or(0)
     };
 
-    (managers, count_files(&appimage_dir), count_files(&tarball_dir))
+    (
+        managers,
+        count_files(&appimage_dir),
+        count_files(&tarball_dir),
+    )
 }
 
 async fn set_systemd_timer(enable: bool) -> bool {
@@ -3046,7 +3854,10 @@ async fn set_systemd_timer(enable: bool) -> bool {
         let timer = "[Unit]\nDescription=Daily CherryPit Update Check\n\n[Timer]\nOnBootSec=10min\nOnUnitActiveSec=24h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n";
         let _ = tokio::fs::write(user_dir.join("cherrypit-check.service"), service).await;
         let _ = tokio::fs::write(user_dir.join("cherrypit-check.timer"), timer).await;
-        let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status().await;
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status()
+            .await;
     }
 
     let action = if enable { "enable" } else { "disable" };

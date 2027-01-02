@@ -24,6 +24,13 @@ jobs:
           - s390x-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
+      - name: Verify release tag matches package version
+        run: |
+          release_version="${GITHUB_REF_NAME#v}"
+          for manifest in crates/updater-core/Cargo.toml crates/updater-providers/Cargo.toml crates/updater-gui/Cargo.toml; do
+            package_version="$(grep -m1 '^version = ' "$manifest" | cut -d '"' -f 2)"
+            test "$package_version" = "$release_version"
+          done
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -33,10 +40,14 @@ jobs:
         run: cross build --release --locked --target ${{ matrix.target }} -p updater-gui
       - name: Package target binary
         run: scripts/package-linux-tarball.sh "${{ matrix.target }}"
+      - name: Stage standalone updater binary
+        run: install -Dm755 "target/${{ matrix.target }}/release/updater-gui" "dist/CherryPit-${{ matrix.target }}"
       - uses: actions/upload-artifact@v4
         with:
           name: CherryPit-${{ matrix.target }}
-          path: dist/CherryPit-${{ matrix.target }}.tar.gz
+          path: |
+            dist/CherryPit-${{ matrix.target }}.tar.gz
+            dist/CherryPit-${{ matrix.target }}
           if-no-files-found: error
 
   x86_64-appimage:
@@ -44,6 +55,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Verify release tag matches package version
+        run: |
+          release_version="${GITHUB_REF_NAME#v}"
+          for manifest in crates/updater-core/Cargo.toml crates/updater-providers/Cargo.toml crates/updater-gui/Cargo.toml; do
+            package_version="$(grep -m1 '^version = ' "$manifest" | cut -d '"' -f 2)"
+            test "$package_version" = "$release_version"
+          done
       - uses: dtolnay/rust-toolchain@stable
       - name: Build AppImage
         run: scripts/build-appimage.sh

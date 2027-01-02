@@ -32,7 +32,7 @@ ldd "$APPDIR/usr/bin/cherrypit" | awk "/=> \// {print \$3}" | while read -r lib;
     fi
 done
 
-printf "#!/usr/bin/env bash\nHERE=\"\$(dirname \"\$(readlink -f \"\${0}\")\")\"\nexport LD_LIBRARY_PATH=\"\${HERE}/usr/lib:\${LD_LIBRARY_PATH:-}\"\nexec \"\${HERE}/usr/bin/cherrypit\" \"\$@\"\n" > "$APPDIR/AppRun"
+printf "#!/usr/bin/env bash\nHERE=\"\$(dirname \"\$(readlink -f \"\${0}\")\")\"\nexport LD_LIBRARY_PATH=\"\${HERE}/usr/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}\"\nexec \"\${HERE}/usr/bin/cherrypit\" \"\$@\"\n" > "$APPDIR/AppRun"
 chmod +x "$APPDIR/AppRun"
 
 TOOL="$DIST_DIR/appimagetool-x86_64.AppImage"
